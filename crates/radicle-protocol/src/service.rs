@@ -1460,6 +1460,9 @@ where
                         // It's possible for a fetch to succeed but nothing was updated.
                         if updated.is_empty() || updated.iter().all(|u| u.is_skipped()) {
                             debug!(target: "service", "Nothing to announce, no refs were updated..");
+                        } else if !self.config.inventory.is_announce() {
+                            // They would name a repository we seed.
+                            debug!(target: "service", "Not announcing the refs fetched for {rid}: the inventory mode is `none`");
                         } else {
                             // Finally, announce the refs. This is useful for nodes to know what we've synced,
                             // beyond just knowing that we have added an item to our inventory.
@@ -2144,7 +2147,7 @@ where
         message: Message,
     ) -> Result<(), session::Error> {
         let local = *self.nid();
-        let relay = self.config.is_relay();
+        let relay = self.relays();
         let Some(peer) = self.sessions.get_mut(remote) else {
             debug!(target: "service", "Session not found for {remote}");
             return Ok(());
@@ -2197,7 +2200,7 @@ where
                 let relayer_addr = peer.addr.clone();
 
                 if let Some(id) = self.handle_announcement(relayer, &relayer_addr, &ann)?
-                    && self.config.is_relay()
+                    && self.relays()
                 {
                     if let AnnouncementMessage::Inventory(_) = ann.message {
                         if let Err(e) = self
@@ -2231,6 +2234,16 @@ where
                             };
                             // Don't send announcements authored by the remote, back to the remote.
                             if ann.node == *remote {
+                                continue;
+                            }
+                            // Under `InventoryMode::None`, our own stored announcements from
+                            // before name the repositories we seed: our inventory, and the
+                            // refs we announced after a fetch. Only the refs of our own
+                            // namespace are replayed, and an inventory that lists none.
+                            if ann.node == local
+                                && !self.config.inventory.is_announce()
+                                && !names_no_seeded_repository(&ann.message, &local)
+                            {
                                 continue;
                             }
                             // Only send a `RefsAnnouncement` for repositories that are visible to
@@ -2392,7 +2405,7 @@ where
         (
             vec![
                 Message::node(self.node.clone(), &self.secret_key),
-                Message::inventory(inventory, &self.secret_key),
+                Message::inventory(self.announced(inventory), &self.secret_key),
                 Message::subscribe(filter, since, Timestamp::MAX),
             ],
             passes,
@@ -2622,6 +2635,20 @@ where
         remotes: impl IntoIterator<Item = NodeId>,
         own: bool,
     ) -> Result<(Vec<RefsAt>, Timestamp), Error> {
+        // Under `InventoryMode::None`, only the refs of our own namespace, our
+        // own writes, are announced, or kept to announce once the repository
+        // opens: another's would name a repository we seed. With none left,
+        // nothing is.
+        let local = *self.nid();
+        let announce = self.config.inventory.is_announce();
+        let remotes = remotes
+            .into_iter()
+            .filter(|remote| announce || *remote == local)
+            .collect::<Vec<_>>();
+        if !announce && remotes.is_empty() {
+            debug!(target: "service", "Not announcing refs of {rid} of any namespace but ours: the inventory mode is `none`");
+            return Ok((Vec::new(), Timestamp::from(self.clock)));
+        }
         // The repository gate's pass, held until the announcement is queued:
         // a close to a state that doesn't announce waits for it.
         let Some(_pass) = self.repositories.admit(rid, Purpose::Announce) else {
@@ -2772,13 +2799,37 @@ where
     }
 
     /// Return a new filter object, based on our seeding policy.
+    ///
+    /// Under [`InventoryMode::None`](radicle::node::config::InventoryMode::None)
+    /// it matches every repository: it would name the ones we seed otherwise.
     fn filter(&self) -> Filter {
-        if self.config.seeding_policy.is_allow() {
+        if self.config.seeding_policy.is_allow() || !self.config.inventory.is_announce() {
             // TODO: Remove bits for blocked repos.
             Filter::default()
         } else {
             self.filter.clone()
         }
+    }
+
+    /// The inventory we send for `inventory`, ours: under
+    /// [`InventoryMode::None`](radicle::node::config::InventoryMode::None), one
+    /// that lists no repository, with the same timestamp, so that peers drop
+    /// the routes an earlier inventory of ours gave them.
+    fn announced(&self, inventory: InventoryAnnouncement) -> InventoryAnnouncement {
+        if self.config.inventory.is_announce() {
+            inventory
+        } else {
+            gossip::inventory(inventory.timestamp, [])
+        }
+    }
+
+    /// Whether we relay others' announcements, and replay them to subscribers.
+    /// Under [`InventoryMode::None`](radicle::node::config::InventoryMode::None)
+    /// we don't, whatever the relay setting: we relay a refs announcement only
+    /// for a repository we hold, and others' inventories and refs may name a
+    /// repository we seed.
+    fn relays(&self) -> bool {
+        self.config.is_relay() && self.config.inventory.is_announce()
     }
 
     /// Get a timestamp for using in announcements.
@@ -2839,6 +2890,11 @@ where
     ////////////////////////////////////////////////////////////////////////////
 
     fn relay_announcements(&mut self) -> Result<(), Error> {
+        // Under `InventoryMode::None`, others' announcements marked for relay
+        // before the mode was set aren't relayed either.
+        if !self.config.inventory.is_announce() {
+            return Ok(());
+        }
         let now = self.clock.into();
         let rows = self.database_mut().gossip_mut().relays(now)?;
         let local = *self.nid();
@@ -2869,7 +2925,7 @@ where
             debug!(target: "service", "Skipping redundant inventory announcement (t={})", inventory.timestamp);
             return;
         }
-        let msg = AnnouncementMessage::from(inventory);
+        let msg = AnnouncementMessage::from(self.announced(inventory));
 
         self.outbox.announce(
             msg.signed(&self.secret_key),
@@ -3210,6 +3266,21 @@ pub trait ServiceState {
     fn config(&self) -> &Config;
     /// Get service metrics.
     fn metrics(&self) -> &Metrics;
+}
+
+/// Whether `ann`, an announcement of ours, names no repository we seed but
+/// through our own writes: refs of our own namespace `local` only, an
+/// inventory that lists no repository, or a node announcement. Under
+/// [`InventoryMode::None`](radicle::node::config::InventoryMode::None), no
+/// other of ours is replayed.
+fn names_no_seeded_repository(ann: &AnnouncementMessage, local: &NodeId) -> bool {
+    match ann {
+        AnnouncementMessage::Refs(refs) => {
+            !refs.refs.is_empty() && refs.refs.iter().all(|r| r.remote == *local)
+        }
+        AnnouncementMessage::Inventory(inventory) => inventory.inventory.is_empty(),
+        AnnouncementMessage::Node(_) => true,
+    }
 }
 
 impl<D, S> ServiceState for Service<D, S>
