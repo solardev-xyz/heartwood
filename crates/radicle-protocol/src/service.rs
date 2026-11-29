@@ -2147,7 +2147,7 @@ where
         message: Message,
     ) -> Result<(), session::Error> {
         let local = *self.nid();
-        let relay = self.config.is_relay();
+        let relay = self.relays();
         let Some(peer) = self.sessions.get_mut(remote) else {
             debug!(target: "service", "Session not found for {remote}");
             return Ok(());
@@ -2200,7 +2200,7 @@ where
                 let relayer_addr = peer.addr.clone();
 
                 if let Some(id) = self.handle_announcement(relayer, &relayer_addr, &ann)?
-                    && self.config.is_relay()
+                    && self.relays()
                 {
                     if let AnnouncementMessage::Inventory(_) = ann.message {
                         if let Err(e) = self
@@ -2635,6 +2635,20 @@ where
         remotes: impl IntoIterator<Item = NodeId>,
         own: bool,
     ) -> Result<(Vec<RefsAt>, Timestamp), Error> {
+        // Under `InventoryMode::None`, only the refs of our own namespace, our
+        // own writes, are announced, or kept to announce once the repository
+        // opens: another's would name a repository we seed. With none left,
+        // nothing is.
+        let local = *self.nid();
+        let announce = self.config.inventory.is_announce();
+        let remotes = remotes
+            .into_iter()
+            .filter(|remote| announce || *remote == local)
+            .collect::<Vec<_>>();
+        if !announce && remotes.is_empty() {
+            debug!(target: "service", "Not announcing refs of {rid} of any namespace but ours: the inventory mode is `none`");
+            return Ok((Vec::new(), Timestamp::from(self.clock)));
+        }
         // The repository gate's pass, held until the announcement is queued:
         // a close to a state that doesn't announce waits for it.
         let Some(_pass) = self.repositories.admit(rid, Purpose::Announce) else {
@@ -2809,6 +2823,15 @@ where
         }
     }
 
+    /// Whether we relay others' announcements, and replay them to subscribers.
+    /// Under [`InventoryMode::None`](radicle::node::config::InventoryMode::None)
+    /// we don't, whatever the relay setting: we relay a refs announcement only
+    /// for a repository we hold, and others' inventories and refs may name a
+    /// repository we seed.
+    fn relays(&self) -> bool {
+        self.config.is_relay() && self.config.inventory.is_announce()
+    }
+
     /// Get a timestamp for using in announcements.
     /// Never returns the same timestamp twice.
     fn timestamp(&mut self) -> Timestamp {
@@ -2867,6 +2890,11 @@ where
     ////////////////////////////////////////////////////////////////////////////
 
     fn relay_announcements(&mut self) -> Result<(), Error> {
+        // Under `InventoryMode::None`, others' announcements marked for relay
+        // before the mode was set aren't relayed either.
+        if !self.config.inventory.is_announce() {
+            return Ok(());
+        }
         let now = self.clock.into();
         let rows = self.database_mut().gossip_mut().relays(now)?;
         let local = *self.nid();

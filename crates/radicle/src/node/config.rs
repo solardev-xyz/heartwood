@@ -460,10 +460,12 @@ pub enum InventoryMode {
     /// Announce none of them. The node's inventory is empty, and signed, so
     /// that peers drop the routes an earlier inventory gave them; its
     /// subscription filter matches every repository; it doesn't announce the
-    /// refs it fetches, and replays none of its stored announcements that
-    /// name another namespace's refs or list a repository. It still announces
-    /// the refs of its own writes, and serves a fetch of a repository it seeds
-    /// to a peer that asks for it by its RID.
+    /// refs it fetches, nor any namespace's refs but its own, and replays none
+    /// of its stored announcements that name another namespace's refs or list
+    /// a repository; it relays and replays no other node's announcement,
+    /// whatever [`Config::relay`] says. It still announces the refs of its own
+    /// writes, and serves a fetch of a repository it seeds to a peer that asks
+    /// for it by its RID.
     None,
 }
 
