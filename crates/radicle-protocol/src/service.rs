@@ -1460,6 +1460,9 @@ where
                         // It's possible for a fetch to succeed but nothing was updated.
                         if updated.is_empty() || updated.iter().all(|u| u.is_skipped()) {
                             debug!(target: "service", "Nothing to announce, no refs were updated..");
+                        } else if !self.config.inventory.is_announce() {
+                            // They would name a repository we seed.
+                            debug!(target: "service", "Not announcing the refs fetched for {rid}: the inventory mode is `none`");
                         } else {
                             // Finally, announce the refs. This is useful for nodes to know what we've synced,
                             // beyond just knowing that we have added an item to our inventory.
@@ -2233,6 +2236,16 @@ where
                             if ann.node == *remote {
                                 continue;
                             }
+                            // Under `InventoryMode::None`, our own stored announcements from
+                            // before name the repositories we seed: our inventory, and the
+                            // refs we announced after a fetch. Only the refs of our own
+                            // namespace are replayed, and an inventory that lists none.
+                            if ann.node == local
+                                && !self.config.inventory.is_announce()
+                                && !names_no_seeded_repository(&ann.message, &local)
+                            {
+                                continue;
+                            }
                             // Only send a `RefsAnnouncement` for repositories that are visible to
                             // the peer. If we do not have the repository, we can not know whether
                             // it should be visible to the peer or not, so we default to `false`.
@@ -2392,7 +2405,7 @@ where
         (
             vec![
                 Message::node(self.node.clone(), &self.secret_key),
-                Message::inventory(inventory, &self.secret_key),
+                Message::inventory(self.announced(inventory), &self.secret_key),
                 Message::subscribe(filter, since, Timestamp::MAX),
             ],
             passes,
@@ -2772,12 +2785,27 @@ where
     }
 
     /// Return a new filter object, based on our seeding policy.
+    ///
+    /// Under [`InventoryMode::None`](radicle::node::config::InventoryMode::None)
+    /// it matches every repository: it would name the ones we seed otherwise.
     fn filter(&self) -> Filter {
-        if self.config.seeding_policy.is_allow() {
+        if self.config.seeding_policy.is_allow() || !self.config.inventory.is_announce() {
             // TODO: Remove bits for blocked repos.
             Filter::default()
         } else {
             self.filter.clone()
+        }
+    }
+
+    /// The inventory we send for `inventory`, ours: under
+    /// [`InventoryMode::None`](radicle::node::config::InventoryMode::None), one
+    /// that lists no repository, with the same timestamp, so that peers drop
+    /// the routes an earlier inventory of ours gave them.
+    fn announced(&self, inventory: InventoryAnnouncement) -> InventoryAnnouncement {
+        if self.config.inventory.is_announce() {
+            inventory
+        } else {
+            gossip::inventory(inventory.timestamp, [])
         }
     }
 
@@ -2869,7 +2897,7 @@ where
             debug!(target: "service", "Skipping redundant inventory announcement (t={})", inventory.timestamp);
             return;
         }
-        let msg = AnnouncementMessage::from(inventory);
+        let msg = AnnouncementMessage::from(self.announced(inventory));
 
         self.outbox.announce(
             msg.signed(&self.secret_key),
@@ -3210,6 +3238,21 @@ pub trait ServiceState {
     fn config(&self) -> &Config;
     /// Get service metrics.
     fn metrics(&self) -> &Metrics;
+}
+
+/// Whether `ann`, an announcement of ours, names no repository we seed but
+/// through our own writes: refs of our own namespace `local` only, an
+/// inventory that lists no repository, or a node announcement. Under
+/// [`InventoryMode::None`](radicle::node::config::InventoryMode::None), no
+/// other of ours is replayed.
+fn names_no_seeded_repository(ann: &AnnouncementMessage, local: &NodeId) -> bool {
+    match ann {
+        AnnouncementMessage::Refs(refs) => {
+            !refs.refs.is_empty() && refs.refs.iter().all(|r| r.remote == *local)
+        }
+        AnnouncementMessage::Inventory(inventory) => inventory.inventory.is_empty(),
+        AnnouncementMessage::Node(_) => true,
+    }
 }
 
 impl<D, S> ServiceState for Service<D, S>

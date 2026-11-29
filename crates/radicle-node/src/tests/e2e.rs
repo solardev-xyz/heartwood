@@ -4886,3 +4886,80 @@ fn test_a_static_node_with_no_peers_dials_no_one() {
         }
     }
 }
+
+#[test]
+// Freedom's "Don't announce what I seed" (inventory mode `none`): Alice's
+// inventory reaches Bob empty, so he has no route to her repository; asked for
+// it by its RID, she serves it. The refs of her later COB write still reach
+// him, and he fetches them.
+fn inventory_none_serves_a_fetch_by_rid() {
+    use radicle::node::config::InventoryMode;
+    use radicle::storage::refs::RefsAt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut alice = Node::init(
+        tmp.path(),
+        Config {
+            inventory: InventoryMode::None,
+            ..config::relay("alice")
+        },
+        13,
+    );
+    let bob = Node::init(tmp.path(), config::relay("bob"), 37);
+    let acme = alice.project("acme", "");
+
+    let mut alice = alice.spawn();
+    let mut bob = bob.spawn();
+    let events = bob.handle.events();
+    bob.connect(&alice);
+
+    let inventory = events
+        .wait(
+            |e| match e {
+                Event::InventoryAnnounced { nid, inventory, .. } if *nid == alice.id => {
+                    Some(inventory.clone())
+                }
+                _ => None,
+            },
+            time::Duration::from_secs(6),
+        )
+        .unwrap();
+    assert!(inventory.is_empty(), "Alice announced {inventory:?}");
+    assert!(
+        !bob.routing().any(|(rid, _)| rid == acme),
+        "Bob has a route to {acme}"
+    );
+
+    // Bob asks Alice for it by its RID.
+    bob.handle.seed(acme, Scope::All).unwrap();
+    let result = bob
+        .handle
+        .fetch(acme, alice.id, DEFAULT_TIMEOUT, None)
+        .unwrap();
+    assert!(result.is_success(), "the fetch by RID failed: {result:?}");
+    assert!(bob.storage.contains(&acme).unwrap());
+
+    // Alice writes an issue and announces its refs.
+    let issue_id = alice.issue(acme, Title::new("Alice's issue").unwrap(), "[..]");
+    let refs = alice.handle.announce_refs_for(acme, [alice.id]).unwrap();
+    let until = time::Instant::now() + time::Duration::from_secs(20);
+    loop {
+        let repo = bob.storage.repository(acme).unwrap();
+        if RefsAt::new(&repo, alice.id).map(|r| r.at).ok() == Some(refs.at) {
+            break;
+        }
+        assert!(
+            time::Instant::now() < until,
+            "the refs of Alice's write never reached Bob"
+        );
+        events
+            .wait(
+                |e| matches!(e, Event::RefsFetched { .. }).then_some(()),
+                time::Duration::from_millis(500),
+            )
+            .ok();
+    }
+    let repo = bob.storage.repository(acme).unwrap();
+    let issues = issue::Issues::open(&repo, WriteAs::new(&bob.signer)).unwrap();
+    assert!(issues.get(&issue_id).unwrap().is_some());
+}

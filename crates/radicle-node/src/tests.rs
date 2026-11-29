@@ -3398,3 +3398,317 @@ fn gate_closing_waits_for_an_inventory_under_way() {
         assert_eq!(closed, Ok(()), "announce: {announce}");
     }
 }
+
+/// Amy, under the inventory mode `mode`, with a storage of repositories
+/// created by the key of `creator`, all of which she seeds.
+fn inventory_mode_peer(tmp: &std::path::Path, mode: InventoryMode, creator: u8) -> Peer<Storage> {
+    let signer = SigningKey::mock(creator as usize);
+    let storage = fixtures::storage(tmp.join("amy"), &signer).unwrap();
+    Peer::new_with("amy", AMY, storage, |config| config.config.inventory = mode)
+}
+
+/// The repositories of `seeded` that `messages` name to their peer: in an
+/// inventory, in a subscription filter that doesn't match every repository,
+/// or in a refs announcement with refs of a namespace other than `local`'s.
+/// The refs of `local`'s own namespace are its own writes, which it announces
+/// whatever its inventory mode.
+fn seeded_named(
+    messages: impl Iterator<Item = Message>,
+    seeded: &BTreeSet<RepoId>,
+    local: &radicle::node::NodeId,
+) -> BTreeSet<RepoId> {
+    let mut named = BTreeSet::new();
+    for message in messages {
+        match message {
+            Message::Announcement(Announcement {
+                message: AnnouncementMessage::Inventory(inventory),
+                ..
+            }) => named.extend(inventory.inventory.iter().filter(|r| seeded.contains(r))),
+            Message::Announcement(Announcement {
+                message: AnnouncementMessage::Refs(refs),
+                ..
+            }) => {
+                if seeded.contains(&refs.rid) && refs.refs.iter().any(|r| r.remote != *local) {
+                    named.insert(refs.rid);
+                }
+            }
+            Message::Subscribe(subscribe) if subscribe.filter != Filter::default() => {
+                named.extend(seeded.iter().filter(|r| subscribe.filter.contains(r)))
+            }
+            _ => {}
+        }
+    }
+    named
+}
+
+/// How many messages of `messages` are inventories and subscriptions.
+fn inventories_and_subscriptions(messages: &[Message]) -> (usize, usize) {
+    let inventories = messages
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                Message::Announcement(Announcement {
+                    message: AnnouncementMessage::Inventory(_),
+                    ..
+                })
+            )
+        })
+        .count();
+    let subscriptions = messages
+        .iter()
+        .filter(|m| matches!(m, Message::Subscribe(_)))
+        .count();
+    (inventories, subscriptions)
+}
+
+/// What Amy, under `mode`, names to Bob of the repositories she seeds, step
+/// by step: her initial messages, the replay of her stored announcements, an
+/// inventory announcement, and the subscription after a new seed. With how
+/// many refs announcements of her own namespace the replay held.
+fn inventory_mode_steps(mode: InventoryMode) -> (Vec<(&'static str, BTreeSet<RepoId>)>, usize) {
+    use protocol::service::gossip::Store as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut amy = inventory_mode_peer(tmp.path(), mode, AMY);
+    let bob = Peer::bob();
+    let (local, remote) = (*amy.nid(), *bob.nid());
+    let mut seeded = amy.inventory().into_iter().collect::<BTreeSet<_>>();
+    assert!(seeded.len() > 1, "a storage of repositories to seed");
+    let mut steps = Vec::new();
+
+    // A new peer's initial messages: one inventory and one subscription.
+    amy.connected(remote, bob.address(), Link::Inbound);
+    let initial = amy.messages(remote).collect::<Vec<_>>();
+    assert_eq!(inventories_and_subscriptions(&initial), (1, 1), "{mode:?}");
+    steps.push((
+        "initial",
+        seeded_named(initial.into_iter(), &seeded, &local),
+    ));
+
+    // What Amy stored while she announced: her inventory, the refs she
+    // announced after fetching Bob's, and the refs of her own writes. Later
+    // than the refs of her own her start stored, so that they replace them.
+    let mut repos = seeded.iter().copied();
+    let (fetched, written) = (repos.next().unwrap(), repos.next().unwrap());
+    let stored = Timestamp::from(*amy.clock() + LocalDuration::from_secs(60));
+    let own = RefsAt::new(&amy.storage().repository(written).unwrap(), local).unwrap();
+    for message in [
+        AnnouncementMessage::from(InventoryAnnouncement {
+            inventory: seeded
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+            timestamp: stored,
+        }),
+        AnnouncementMessage::from(RefsAnnouncement {
+            rid: fetched,
+            refs: vec![RefsAt { remote, at: own.at }].try_into().unwrap(),
+            timestamp: stored,
+        }),
+        AnnouncementMessage::from(RefsAnnouncement {
+            rid: written,
+            refs: vec![own].try_into().unwrap(),
+            timestamp: stored,
+        }),
+    ] {
+        let ann = message.signed(amy.secret_key());
+        amy.database_mut()
+            .gossip_mut()
+            .announced(&local, &ann)
+            .unwrap()
+            .unwrap();
+    }
+    // Bob asks for every stored announcement.
+    amy.receive(remote, Message::Subscribe(Subscribe::all()));
+    let replay = amy.messages(remote).collect::<Vec<_>>();
+    let own_replayed = refs_of(replay.iter().cloned(), written, local);
+    steps.push(("replay", seeded_named(replay.into_iter(), &seeded, &local)));
+
+    // An inventory announcement to the peers connected.
+    amy.command(Command::AnnounceInventory);
+    let announced = amy.messages(remote).collect::<Vec<_>>();
+    assert_eq!(
+        inventories_and_subscriptions(&announced),
+        (1, 0),
+        "{mode:?}"
+    );
+    steps.push((
+        "announce",
+        seeded_named(announced.into_iter(), &seeded, &local),
+    ));
+
+    // A new seed, and the subscription it sends.
+    let new = arbitrary::r#gen::<RepoId>(1);
+    seeded.insert(new);
+    let (cmd, result) = Command::seed(new, policy::Scope::All);
+    amy.command(cmd);
+    assert!(result.recv().unwrap().unwrap());
+    let subscribed = amy.messages(remote).collect::<Vec<_>>();
+    assert_eq!(
+        inventories_and_subscriptions(&subscribed),
+        (0, 1),
+        "{mode:?}"
+    );
+    steps.push((
+        "seed",
+        seeded_named(subscribed.into_iter(), &seeded, &local),
+    ));
+
+    (steps, own_replayed)
+}
+
+#[test]
+// Freedom's "Don't announce what I seed" (inventory mode `none`, decisions U1
+// and U2): no repository Amy seeds reaches a peer through her inventory, her
+// subscription filter, or her stored announcements from before. Her inventory
+// is empty and signed, so that peers drop the routes an earlier one gave them.
+// The stored refs of her own writes are still replayed.
+fn inventory_none_names_no_seeded_repository() {
+    let (steps, own_replayed) = inventory_mode_steps(InventoryMode::None);
+    for (step, named) in steps {
+        assert!(named.is_empty(), "{step}: named {named:?}");
+    }
+    assert_eq!(own_replayed, 1, "the refs of her own writes are replayed");
+}
+
+#[test]
+// The default inventory mode, `announce`, is unchanged: Amy's inventory lists
+// what she seeds, her subscription filter names it, and her stored
+// announcements are replayed.
+fn inventory_announce_names_seeded_repositories() {
+    let (steps, own_replayed) = inventory_mode_steps(InventoryMode::default());
+    for (step, named) in steps {
+        assert!(!named.is_empty(), "{step}: named nothing");
+    }
+    assert_eq!(own_replayed, 1);
+}
+
+/// What Amy, under `mode`, sends Cid after a clone of `rid` from Bob, whose
+/// repository it is: the repositories of hers it names, and how many refs
+/// announcements of it she sends.
+fn inventory_mode_after_a_fetch(mode: InventoryMode) -> (BTreeSet<RepoId>, usize, usize) {
+    use radicle::node::routing::Store as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Bob's repositories, in Amy's storage.
+    let mut amy = inventory_mode_peer(tmp.path(), mode, BOB);
+    let (bob, cid) = (Peer::bob(), Peer::cid());
+    let local = *amy.nid();
+    let rid = *amy.inventory().iter().next().unwrap();
+    let repo = amy.storage().repository(rid).unwrap();
+    let doc = repo.identity_doc().unwrap();
+    let sigrefs = RefsAt::new(&repo, *bob.nid()).unwrap();
+    drop(repo);
+    // Not yet in her inventory: the fetch is its clone.
+    amy.database_mut()
+        .routing_mut()
+        .remove_inventory(&rid, &local)
+        .unwrap();
+    amy.connect_to(&bob);
+    amy.connect_to(&cid);
+    // Cid takes every announcement.
+    amy.receive(*cid.nid(), Message::Subscribe(Subscribe::all()));
+    amy.messages(*cid.nid()).for_each(drop);
+
+    let (cmd, result) = Command::fetch(rid, *bob.nid(), DEFAULT_TIMEOUT, None);
+    amy.command(cmd);
+    assert_eq!(amy.fetches().next(), Some((rid, *bob.nid())));
+    amy.fetched(
+        rid,
+        *bob.nid(),
+        Ok(FetchResult {
+            updated: vec![RefUpdate::Created {
+                name: git::fmt::refname!("refs/rad/sigrefs"),
+                oid: sigrefs.at,
+            }],
+            namespaces: [*bob.nid()].into(),
+            clone: true,
+            ..FetchResult::new(doc)
+        }),
+    );
+    assert_matches!(result.try_recv(), Ok(Ok(node::FetchResult::Success { .. })));
+    assert!(
+        amy.inventory().contains(&rid),
+        "the clone is in her inventory"
+    );
+
+    let sent = amy.messages(*cid.nid()).collect::<Vec<_>>();
+    let (inventories, _) = inventories_and_subscriptions(&sent);
+    let refs = refs_of(sent.iter().cloned(), rid, local);
+    (
+        seeded_named(sent.into_iter(), &[rid].into(), &local),
+        inventories,
+        refs,
+    )
+}
+
+#[test]
+// Inventory mode `none` (decision U2): after a fetch, Amy announces neither
+// the refs she fetched nor, after a clone, an inventory that lists it.
+fn inventory_none_announces_nothing_of_a_fetch() {
+    let (named, inventories, refs) = inventory_mode_after_a_fetch(InventoryMode::None);
+    assert!(named.is_empty(), "named {named:?}");
+    assert_eq!(refs, 0, "no refs announcement");
+    // The clone changed her inventory: what she announces of it is empty.
+    assert_eq!(inventories, 1);
+}
+
+#[test]
+// The default inventory mode is unchanged: after a clone, Amy announces her
+// inventory with it, and the refs she fetched.
+fn inventory_announce_announces_a_fetch() {
+    let (named, inventories, refs) = inventory_mode_after_a_fetch(InventoryMode::default());
+    assert_eq!(named.len(), 1);
+    assert_eq!((inventories, refs), (1, 1));
+}
+
+#[test]
+// Inventory mode `none` (decision U2): the refs of a local COB write are still
+// announced, so that a new issue reaches peers; as under the default mode.
+fn inventory_none_announces_the_refs_of_a_local_cob_write() {
+    for mode in [InventoryMode::None, InventoryMode::Announce] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut amy = inventory_mode_peer(tmp.path(), mode, AMY);
+        let bob = Peer::bob();
+        let local = *amy.nid();
+        let rid = *amy.inventory().iter().next().unwrap();
+        amy.connect_to(&bob);
+        amy.receive(*bob.nid(), Message::Subscribe(Subscribe::all()));
+        amy.messages(*bob.nid()).for_each(drop);
+
+        let repo = amy.storage().repository(rid).unwrap();
+        let before = RefsAt::new(&repo, local).unwrap();
+        radicle::issue::Cache::no_cache(&repo, amy.secret_key())
+            .unwrap()
+            .create(
+                cob::Title::new("Amy's issue").unwrap(),
+                "[..]",
+                &[],
+                &[],
+                [],
+            )
+            .unwrap();
+        let after = RefsAt::new(&repo, local).unwrap();
+        assert_ne!(before, after, "the write signed her refs");
+        drop(repo);
+
+        let (cmd, result) = Command::announce_refs(rid, [local].into());
+        amy.command(cmd);
+        assert_eq!(result.try_recv().unwrap().unwrap(), after, "{mode:?}");
+        let announced = amy
+            .messages(*bob.nid())
+            .filter_map(|m| match m {
+                Message::Announcement(Announcement {
+                    node,
+                    message: AnnouncementMessage::Refs(refs),
+                    ..
+                }) if node == local && refs.rid == rid => Some(refs.refs.to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(announced, vec![vec![after]], "{mode:?}");
+    }
+}

@@ -444,6 +444,36 @@ pub enum DefaultSeedingPolicy {
     Block,
 }
 
+/// What the node tells its peers of the repositories it seeds.
+///
+/// An unknown value fails the configuration rather than falling back to
+/// [`InventoryMode::Announce`].
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum InventoryMode {
+    /// Announce them. The node's inventory lists the public repositories it
+    /// seeds, its subscription filter names the repositories it seeds, and it
+    /// announces the refs it fetches.
+    #[default]
+    Announce,
+    /// Announce none of them. The node's inventory is empty, and signed, so
+    /// that peers drop the routes an earlier inventory gave them; its
+    /// subscription filter matches every repository; it doesn't announce the
+    /// refs it fetches, and replays none of its stored announcements that
+    /// name another namespace's refs or list a repository. It still announces
+    /// the refs of its own writes, and serves a fetch of a repository it seeds
+    /// to a peer that asks for it by its RID.
+    None,
+}
+
+impl InventoryMode {
+    /// Whether the node announces the repositories it seeds.
+    pub fn is_announce(&self) -> bool {
+        matches!(self, Self::Announce)
+    }
+}
+
 /// [`Scope`] provides a schema for [`policy::Scope`], where the inner scope is
 /// optional. It is introduced to allow ease migration to a future
 /// version of [`DefaultSeedingPolicy::Allow`], where no or different defaults
@@ -641,6 +671,10 @@ pub struct Config {
     /// Default seeding policy.
     #[serde(default)]
     pub seeding_policy: DefaultSeedingPolicy,
+    /// What the node announces of the repositories it seeds. Absent, it
+    /// announces them.
+    #[serde(default, skip_serializing_if = "crate::serde_ext::is_default")]
+    pub inventory: InventoryMode,
     /// Database configuration.
     #[serde(default, skip_serializing_if = "crate::serde_ext::is_default")]
     pub database: node::db::config::Config,
@@ -687,6 +721,7 @@ impl Config {
             workers: Workers::default(),
             log: LogLevel::default(),
             seeding_policy: DefaultSeedingPolicy::default(),
+            inventory: InventoryMode::default(),
             database: node::db::config::Config::default(),
             extra: json::Map::default(),
             fetch: Fetch::default(),
@@ -1127,5 +1162,60 @@ mod test {
             Some(UserAgent::from_str(&default_as_string).unwrap()),
             actual.user_agent
         );
+    }
+
+    #[test]
+    fn inventory_absent_announces() {
+        let actual: super::Config = serde_json::from_value(json!({
+            "alias": "radicle",
+        }))
+        .unwrap();
+        assert_eq!(super::InventoryMode::Announce, actual.inventory);
+        assert!(actual.inventory.is_announce());
+        assert_eq!(
+            super::InventoryMode::Announce,
+            super::Config::new(Alias::new("radicle")).inventory
+        );
+    }
+
+    #[test]
+    fn inventory_modes() {
+        for (value, mode) in [
+            ("announce", super::InventoryMode::Announce),
+            ("none", super::InventoryMode::None),
+        ] {
+            let actual: super::Config = serde_json::from_value(json!({
+                "alias": "radicle",
+                "inventory": value,
+            }))
+            .unwrap();
+            assert_eq!(mode, actual.inventory);
+        }
+        assert!(!super::InventoryMode::None.is_announce());
+    }
+
+    #[test]
+    fn inventory_unknown_fails() {
+        // A privacy setting doesn't fall back to announcing on a typo.
+        for value in [json!("nothing"), json!("None"), json!(null), json!(false)] {
+            let result = serde_json::from_value::<super::Config>(json!({
+                "alias": "radicle",
+                "inventory": value,
+            }));
+            assert!(result.is_err(), "{value} was taken");
+        }
+    }
+
+    #[test]
+    fn inventory_serialized_only_when_none() {
+        let mut config = super::Config::new(Alias::new("radicle"));
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("inventory").is_none(), "{json}");
+
+        config.inventory = super::InventoryMode::None;
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json.get("inventory"), Some(&json!("none")));
+        let back: super::Config = serde_json::from_value(json).unwrap();
+        assert_eq!(super::InventoryMode::None, back.inventory);
     }
 }
