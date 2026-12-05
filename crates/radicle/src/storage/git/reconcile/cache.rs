@@ -208,9 +208,30 @@ pub struct LeftOut {
     pub changes: usize,
     /// The first change left out.
     pub first: git::Oid,
-    /// Why it was: its signature doesn't verify, or the error its actions
-    /// gave. It may hold what the change's author wrote.
+    /// Why it was.
+    pub why: Why,
+    /// The error its actions gave, or that its signature doesn't verify. It
+    /// may hold what the change's author wrote, a ref name among it.
     pub reason: String,
+}
+
+/// Why a change was left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its signature doesn't verify.
+    Signature,
+    /// Its actions don't apply, under the COB's rules.
+    Actions,
+}
+
+impl Why {
+    /// Its name, for a log.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Signature => "signature",
+            Self::Actions => "actions",
+        }
+    }
 }
 
 /// A COB, materialized: its row, unless it has no tips or its root is
@@ -481,6 +502,7 @@ pub fn materialize_within(
                     whole: true,
                     changes: 1,
                     first: root,
+                    why: Why::Signature,
                     reason: cob::Discard::Signature.to_string(),
                 }),
             });
@@ -494,6 +516,7 @@ pub fn materialize_within(
                     whole: true,
                     changes: 1,
                     first: *id,
+                    why: Why::Actions,
                     reason: format!("its actions don't apply: {e}"),
                 }),
             });
@@ -518,6 +541,10 @@ pub fn materialize_within(
         whole: false,
         changes: discarded.len(),
         first: first.id,
+        why: match first.why {
+            cob::Discard::Signature => Why::Signature,
+            cob::Discard::Apply(_) => Why::Actions,
+        },
         reason: first.why.to_string(),
     });
     Ok(Materialized {
@@ -1716,6 +1743,7 @@ mod tests {
             (Kind::Issue, id, false, 1)
         );
         assert_eq!(left_out.first, forged);
+        assert_eq!(left_out.why, Why::Signature);
         assert!(left_out.reason.contains("signature"), "{}", left_out.reason);
     }
 
@@ -1760,6 +1788,7 @@ mod tests {
             (left_out.whole, left_out.changes, left_out.first),
             (false, 1, redact)
         );
+        assert_eq!(left_out.why, Why::Actions);
         assert!(left_out.reason.contains("missing"), "{}", left_out.reason);
     }
 
@@ -1845,6 +1874,7 @@ mod tests {
             (Kind::Issue, id, true, 1)
         );
         assert_eq!(left_out.first, *id);
+        assert_eq!(left_out.why, Why::Actions);
         assert!(
             left_out.reason.contains("not authorized to apply Label"),
             "{}",
