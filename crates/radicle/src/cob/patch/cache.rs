@@ -682,6 +682,7 @@ mod query {
     /// temporary file. A `GROUP BY` on the status needed one, of the size of all the
     /// repository's patches.
     pub(super) const COUNTS: &str = "SELECT
+             NULL AS state,
              COUNT(*) AS total,
              COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'draft') AS draft,
              COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'open') AS open,
@@ -691,54 +692,90 @@ mod query {
          WHERE repo = ?1";
 
     /// The state of each of a repository's patches whose status none of the filters
-    /// in [`COUNTS`] matches. Its query plan has no `USE TEMP B-TREE` either.
-    pub(super) const COUNTS_OTHER: &str = "SELECT patch->'$.state' AS state
+    /// in [`COUNTS`] matches, in the columns of [`COUNTS`], with `NULL` counts.
+    pub(super) const OTHER: &str = "SELECT
+             patch->'$.state', NULL, NULL, NULL, NULL, NULL
          FROM patches
          WHERE repo = ?1
          AND (patch->>'$.state.status' IS NULL
               OR patch->>'$.state.status' NOT IN ('draft', 'open', 'archived', 'merged'))";
 
+    /// The row of [`COUNTS`], then the rows of [`OTHER`], in one statement.
+    ///
+    /// Without an explicit transaction, a statement runs in a read transaction of its own
+    /// until it is done, so the counts and the other states come from one snapshot of the
+    /// cache: under WAL, the transaction holds its snapshot; under a rollback journal, it
+    /// holds the shared lock, which keeps any other connection from committing. Its query
+    /// plan is that of [`COUNTS`], then that of [`OTHER`]: `UNION ALL` needs no
+    /// `USE TEMP B-TREE` either.
+    pub(super) fn counts_and_other() -> String {
+        format!("{COUNTS} UNION ALL {OTHER}")
+    }
+
     pub(super) fn counts(
         db: &sql::ConnectionThreadSafe,
         rid: &RepoId,
     ) -> Result<PatchCounts, Error> {
+        counts_with(db, rid, || {})
+    }
+
+    /// [`counts`], calling `between` between its first statement and its second, if
+    /// there is one, so that tests can change the cache there.
+    pub(super) fn counts_with(
+        db: &sql::ConnectionThreadSafe,
+        rid: &RepoId,
+        between: impl FnOnce(),
+    ) -> Result<PatchCounts, Error> {
         let mut stmt = db.prepare(COUNTS)?;
         stmt.bind((1, rid))?;
 
-        let (total, counts) = match stmt.into_iter().next().transpose()? {
-            // An aggregate without `GROUP BY` always returns one row.
-            None => (0, PatchCounts::default()),
-            Some(row) => {
-                let count = |column: &str| row.try_read::<i64, _>(column).map(|n| n as usize);
-                let counts = PatchCounts {
-                    open: count("open")?,
-                    draft: count("draft")?,
-                    archived: count("archived")?,
-                    merged: count("merged")?,
-                };
-                (count("total")?, counts)
-            }
-        };
+        let (total, counts) = sum(stmt)?;
         if total == counts.total() {
             return Ok(counts);
         }
+        between();
 
-        // Some patches have a status that none of the filters matches. Parse their state,
-        // as counting did before, so that an unknown status fails with the same error.
-        let mut stmt = db.prepare(COUNTS_OTHER)?;
+        // Some patches have a status that none of the filters matches. Count again, and
+        // parse the state of those patches, in one snapshot: a patch changed since the
+        // statement above is then either counted or parsed, never neither.
+        let mut stmt = db.prepare(counts_and_other())?;
         stmt.bind((1, rid))?;
 
-        stmt.into_iter().try_fold(counts, |mut counts, row| {
-            let row = row?;
-            let status = serde_json::from_str::<State>(row.try_read::<&str, _>("state")?)?;
-            match status {
-                State::Draft => counts.draft += 1,
-                State::Open { .. } => counts.open += 1,
-                State::Archived => counts.archived += 1,
-                State::Merged { .. } => counts.merged += 1,
-            }
-            Ok(counts)
-        })
+        let (_, counts) = sum(stmt)?;
+        Ok(counts)
+    }
+
+    /// Sum the rows of a statement of [`COUNTS`], maybe followed by [`OTHER`]. Returns
+    /// the `total` of [`COUNTS`], and the counts by status of all the rows.
+    fn sum(stmt: sql::Statement<'_>) -> Result<(usize, PatchCounts), Error> {
+        stmt.into_iter()
+            .try_fold((0, PatchCounts::default()), |(total, mut counts), row| {
+                let row = row?;
+                let count = |column: &str| row.try_read::<i64, _>(column).map(|n| n as usize);
+
+                match row.try_read::<Option<i64>, _>("total")? {
+                    // The row of `COUNTS`.
+                    Some(n) => {
+                        counts.draft += count("draft")?;
+                        counts.open += count("open")?;
+                        counts.archived += count("archived")?;
+                        counts.merged += count("merged")?;
+                        Ok((total + n as usize, counts))
+                    }
+                    // A row of `OTHER`. Parse its state, as counting did before, so that
+                    // an unknown status fails with the same error.
+                    None => {
+                        let state = row.try_read::<&str, _>("state")?;
+                        match serde_json::from_str::<State>(state)? {
+                            State::Draft => counts.draft += 1,
+                            State::Open { .. } => counts.open += 1,
+                            State::Archived => counts.archived += 1,
+                            State::Merged { .. } => counts.merged += 1,
+                        }
+                        Ok((total, counts))
+                    }
+                }
+            })
     }
 }
 
@@ -747,6 +784,7 @@ mod query {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroU8;
+    use std::path::Path;
     use std::str::FromStr;
 
     use radicle_cob::ObjectId;
@@ -782,6 +820,42 @@ mod tests {
             .with_migrations(migrate::ignore)
             .unwrap();
         Cache { store, cache }
+    }
+
+    /// A cache in a database file at `path`.
+    fn file<'a>(
+        store: &'a MockRepository,
+        path: &Path,
+    ) -> Cache<'a, MockRepository, ReadOnly, Store<Write>> {
+        let store = super::super::Patches::open(store, ReadOnly).unwrap();
+        let cache = Store::<Write>::open(path)
+            .unwrap()
+            .with_migrations(migrate::ignore)
+            .unwrap();
+        Cache { store, cache }
+    }
+
+    /// A cache in a database file at `path`, with an open patch and a patch of an
+    /// unknown status, whose ID is returned too.
+    fn file_with_unknown_status<'a>(
+        repo: &'a MockRepository,
+        path: &Path,
+    ) -> (Cache<'a, MockRepository, ReadOnly, Store<Write>>, PatchId) {
+        let mut cache = file(repo, path);
+        let patch = Patch::new(
+            Title::new("Patch").unwrap(),
+            MergeTarget::Delegates,
+            revision(),
+        );
+        let open = PatchId::from(arbitrary::oid());
+        cache.update(&cache.rid(), &open, &patch).unwrap();
+
+        let mut json = serde_json::to_value(&patch).unwrap();
+        json["state"] = serde_json::json!({ "status": "unknown" });
+        let id = PatchId::from(arbitrary::oid());
+        insert_json(&cache, &id, &json);
+
+        (cache, id)
     }
 
     /// Count the patches as before, with [`GROUPED_COUNTS`].
@@ -1088,13 +1162,105 @@ mod tests {
             "{plan:?}"
         );
 
-        for statement in [query::COUNTS, query::COUNTS_OTHER] {
-            let plan = query_plan(&cache, statement);
+        for statement in [query::COUNTS.to_owned(), query::counts_and_other()] {
+            let plan = query_plan(&cache, &statement);
             assert!(!plan.is_empty());
             assert!(
                 !plan.iter().any(|d| d.contains("TEMP B-TREE")),
                 "{statement}: {plan:?}"
             );
+        }
+    }
+
+    #[test]
+    fn counts_changed_between_statements() {
+        let repair =
+            "UPDATE patches SET patch = json_set(patch, '$.state.status', 'open') WHERE id = ?1";
+        let delete = "DELETE FROM patches WHERE id = ?1";
+        let open = |n| PatchCounts {
+            open: n,
+            ..PatchCounts::default()
+        };
+
+        for (change, expected) in [
+            (Some(repair), Some(open(2))),
+            (Some(delete), Some(open(1))),
+            (None, None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("cache.db");
+            let repo = arbitrary::r#gen::<MockRepository>(1);
+            let (cache, id) = file_with_unknown_status(&repo, &path);
+
+            // The first statement counts the patch of an unknown status in the total, under
+            // no status. Another connection changes that patch before the second statement.
+            let counts = query::counts_with(&cache.cache.db, &cache.rid(), || {
+                if let Some(change) = change {
+                    let db = sql::Connection::open(&path).unwrap();
+                    let mut stmt = db.prepare(change).unwrap();
+                    stmt.bind((1, sql::Value::String(id.to_string()))).unwrap();
+                    assert_eq!(stmt.next().unwrap(), sql::State::Done);
+                    assert_eq!(db.change_count(), 1);
+                }
+            });
+
+            // The counts are those of the cache after the change, as the grouping query
+            // counts them: a repaired patch is counted, not left out.
+            let grouped = grouped_counts(&cache);
+            match expected {
+                Some(expected) => {
+                    assert_eq!(counts.unwrap(), expected);
+                    assert_eq!(grouped.unwrap(), expected);
+                }
+                None => assert_eq!(
+                    counts.unwrap_err().to_string(),
+                    grouped.unwrap_err().to_string()
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn counts_and_other_one_snapshot() {
+        for mode in ["DELETE", "WAL"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("cache.db");
+            let repo = arbitrary::r#gen::<MockRepository>(1);
+            let (cache, id) = file_with_unknown_status(&repo, &path);
+            cache
+                .cache
+                .db
+                .execute(format!("PRAGMA journal_mode = {mode}"))
+                .unwrap();
+
+            let mut stmt = cache.cache.db.prepare(query::counts_and_other()).unwrap();
+            stmt.bind((1, &cache.rid())).unwrap();
+
+            // The row of `COUNTS`: two patches, one of them open.
+            assert_eq!(stmt.next().unwrap(), sql::State::Row);
+            assert_eq!(stmt.read::<i64, _>("total").unwrap(), 2);
+            assert_eq!(stmt.read::<i64, _>("open").unwrap(), 1);
+
+            // Another connection repairs the patch of an unknown status now. Under WAL, the
+            // change commits, after the statement's snapshot; under a rollback journal, it
+            // can't commit while the statement holds the shared lock.
+            let db = sql::Connection::open(&path).unwrap();
+            let repaired = db.execute(format!(
+                "UPDATE patches SET patch = json_set(patch, '$.state.status', 'open') WHERE id = '{id}'"
+            ));
+            assert_eq!(repaired.is_ok(), mode == "WAL", "{mode}: {repaired:?}");
+
+            // The rows of `OTHER` read the snapshot of the row of `COUNTS`: the patch that
+            // isn't counted there is here, with its unknown status.
+            assert_eq!(stmt.next().unwrap(), sql::State::Row, "{mode}");
+            assert_eq!(stmt.read::<Option<i64>, _>("total").unwrap(), None);
+            let state = stmt.read::<String, _>("state").unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&state).unwrap(),
+                serde_json::json!({ "status": "unknown" }),
+                "{mode}"
+            );
+            assert_eq!(stmt.next().unwrap(), sql::State::Done, "{mode}");
         }
     }
 
