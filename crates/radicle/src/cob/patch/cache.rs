@@ -672,19 +672,124 @@ mod query {
         })
     }
 
+    /// Count a repository's patches by status in one row.
+    ///
+    /// Each count is a `COUNT(*)` with a `FILTER` on a known status, and there is no
+    /// `GROUP BY`, so SQLite computes them in a single pass over the repository's rows
+    /// with constant temporary state. Its query plan is only
+    /// `SEARCH patches USING INDEX ix_patches_repo_id (repo=?)`, with no
+    /// `USE TEMP B-TREE`: no sorter has to hold the patches' JSON, in memory or in a
+    /// temporary file. A `GROUP BY` on the status needed one, of the size of all the
+    /// repository's patches.
+    pub(super) const COUNTS: &str = "SELECT
+             COUNT(*) AS total,
+             COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'draft') AS draft,
+             COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'open') AS open,
+             COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'archived') AS archived,
+             COUNT(*) FILTER (WHERE patch->>'$.state.status' = 'merged') AS merged
+         FROM patches
+         WHERE repo = ?1";
+
+    /// The state of each of a repository's patches whose status none of the filters
+    /// in [`COUNTS`] matches. Its query plan has no `USE TEMP B-TREE` either.
+    pub(super) const COUNTS_OTHER: &str = "SELECT patch->'$.state' AS state
+         FROM patches
+         WHERE repo = ?1
+         AND (patch->>'$.state.status' IS NULL
+              OR patch->>'$.state.status' NOT IN ('draft', 'open', 'archived', 'merged'))";
+
     pub(super) fn counts(
         db: &sql::ConnectionThreadSafe,
         rid: &RepoId,
     ) -> Result<PatchCounts, Error> {
-        let mut stmt = db.prepare(
-            "SELECT
-                 patch->'$.state' AS state,
-                 COUNT(*) AS count
-             FROM patches
-             WHERE repo = ?1
-             GROUP BY patch->'$.state.status'",
-        )?;
+        let mut stmt = db.prepare(COUNTS)?;
         stmt.bind((1, rid))?;
+
+        let (total, counts) = match stmt.into_iter().next().transpose()? {
+            // An aggregate without `GROUP BY` always returns one row.
+            None => (0, PatchCounts::default()),
+            Some(row) => {
+                let count = |column: &str| row.try_read::<i64, _>(column).map(|n| n as usize);
+                let counts = PatchCounts {
+                    open: count("open")?,
+                    draft: count("draft")?,
+                    archived: count("archived")?,
+                    merged: count("merged")?,
+                };
+                (count("total")?, counts)
+            }
+        };
+        if total == counts.total() {
+            return Ok(counts);
+        }
+
+        // Some patches have a status that none of the filters matches. Parse their state,
+        // as counting did before, so that an unknown status fails with the same error.
+        let mut stmt = db.prepare(COUNTS_OTHER)?;
+        stmt.bind((1, rid))?;
+
+        stmt.into_iter().try_fold(counts, |mut counts, row| {
+            let row = row?;
+            let status = serde_json::from_str::<State>(row.try_read::<&str, _>("state")?)?;
+            match status {
+                State::Draft => counts.draft += 1,
+                State::Open { .. } => counts.open += 1,
+                State::Archived => counts.archived += 1,
+                State::Merged { .. } => counts.merged += 1,
+            }
+            Ok(counts)
+        })
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroU8;
+    use std::str::FromStr;
+
+    use radicle_cob::ObjectId;
+    use sqlite as sql;
+
+    use crate::cob::cache::{Store, Update, Write};
+    use crate::cob::store::access::ReadOnly;
+    use crate::cob::thread::{Comment, Thread};
+    use crate::cob::{Author, Title, migrate};
+    use crate::patch::{
+        ByRevision, MergeTarget, Patch, PatchCounts, PatchId, Revision, RevisionId, State, Status,
+    };
+    use crate::prelude::{Did, RepoId};
+    use crate::profile::env;
+    use crate::storage::HasRepoId as _;
+    use crate::test::arbitrary;
+    use crate::test::storage::MockRepository;
+
+    use super::{Cache, Patches, query};
+
+    /// The statement that counted patches before, grouping them by status.
+    const GROUPED_COUNTS: &str = "SELECT
+             patch->'$.state' AS state,
+             COUNT(*) AS count
+         FROM patches
+         WHERE repo = ?1
+         GROUP BY patch->'$.state.status'";
+
+    fn memory<'a>(store: &'a MockRepository) -> Cache<'a, MockRepository, ReadOnly, Store<Write>> {
+        let store = super::super::Patches::open(store, ReadOnly).unwrap();
+        let cache = Store::<Write>::memory()
+            .unwrap()
+            .with_migrations(migrate::ignore)
+            .unwrap();
+        Cache { store, cache }
+    }
+
+    /// Count the patches as before, with [`GROUPED_COUNTS`].
+    fn grouped_counts(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+    ) -> Result<PatchCounts, super::Error> {
+        let mut stmt = cache.cache.db.prepare(GROUPED_COUNTS)?;
+        stmt.bind((1, &cache.rid()))?;
 
         stmt.into_iter()
             .try_fold(PatchCounts::default(), |mut counts, row| {
@@ -700,39 +805,39 @@ mod query {
                 Ok(counts)
             })
     }
-}
 
-#[allow(clippy::unwrap_used)]
-#[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::num::NonZeroU8;
-    use std::str::FromStr;
-
-    use radicle_cob::ObjectId;
-
-    use crate::cob::cache::{Store, Update, Write};
-    use crate::cob::store::access::ReadOnly;
-    use crate::cob::thread::{Comment, Thread};
-    use crate::cob::{Author, Title, migrate};
-    use crate::patch::{
-        ByRevision, MergeTarget, Patch, PatchCounts, PatchId, Revision, RevisionId, State, Status,
-    };
-    use crate::prelude::Did;
-    use crate::profile::env;
-    use crate::storage::HasRepoId as _;
-    use crate::test::arbitrary;
-    use crate::test::storage::MockRepository;
-
-    use super::{Cache, Patches};
-
-    fn memory<'a>(store: &'a MockRepository) -> Cache<'a, MockRepository, ReadOnly, Store<Write>> {
-        let store = super::super::Patches::open(store, ReadOnly).unwrap();
-        let cache = Store::<Write>::memory()
-            .unwrap()
-            .with_migrations(migrate::ignore)
+    /// Insert a patch as raw JSON, bypassing its serialization.
+    fn insert_json(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+        id: &PatchId,
+        patch: &serde_json::Value,
+    ) {
+        let mut stmt = cache
+            .cache
+            .db
+            .prepare("INSERT INTO patches (id, repo, patch) VALUES (?1, ?2, ?3)")
             .unwrap();
-        Cache { store, cache }
+        stmt.bind((1, sql::Value::String(id.to_string()))).unwrap();
+        stmt.bind((2, &cache.rid())).unwrap();
+        stmt.bind((3, sql::Value::String(patch.to_string())))
+            .unwrap();
+        stmt.next().unwrap();
+    }
+
+    /// The `detail` column of the statement's query plan.
+    fn query_plan(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+        statement: &str,
+    ) -> Vec<String> {
+        let mut stmt = cache
+            .cache
+            .db
+            .prepare(format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        stmt.bind((1, &cache.rid())).unwrap();
+        stmt.into_iter()
+            .map(|row| row.unwrap().read::<&str, _>("detail").to_owned())
+            .collect()
     }
 
     fn revision() -> (RevisionId, Revision) {
@@ -879,6 +984,118 @@ mod tests {
                 merged: merged_ids.len(),
             }
         );
+    }
+
+    #[test]
+    fn counts_every_state() {
+        let repo = arbitrary::r#gen::<MockRepository>(1);
+        let mut cache = memory(&repo);
+        let states = [
+            State::Draft,
+            State::Open { conflicts: vec![] },
+            State::Open {
+                conflicts: vec![(RevisionId::from(arbitrary::oid()), arbitrary::oid())],
+            },
+            State::Archived,
+            State::Merged {
+                revision: arbitrary::oid().into(),
+                commit: arbitrary::oid(),
+            },
+        ];
+        let patch = |state: &State| Patch {
+            state: state.clone(),
+            ..Patch::new(
+                Title::new("Patch").unwrap(),
+                MergeTarget::Delegates,
+                revision(),
+            )
+        };
+
+        // One patch in the first state, two in the second, and so on.
+        for (i, state) in states.iter().enumerate() {
+            for _ in 0..=i {
+                let id = PatchId::from(arbitrary::oid());
+                cache.update(&cache.rid(), &id, &patch(state)).unwrap();
+            }
+        }
+        // Patches of another repository aren't counted.
+        let other = arbitrary::r#gen::<RepoId>(1);
+        for state in &states {
+            let id = PatchId::from(arbitrary::oid());
+            cache.update(&other, &id, &patch(state)).unwrap();
+        }
+
+        let counts = PatchCounts {
+            draft: 1,
+            open: 2 + 3,
+            archived: 4,
+            merged: 5,
+        };
+        assert_eq!(cache.counts().unwrap(), counts);
+        assert_eq!(grouped_counts(&cache).unwrap(), counts);
+    }
+
+    #[test]
+    fn counts_unknown_status() {
+        // An unknown status, a status that isn't a string, and no state at all.
+        let states = [
+            Some(serde_json::json!({ "status": "unknown" })),
+            Some(serde_json::json!({ "status": 1 })),
+            None,
+        ];
+
+        for state in states {
+            let repo = arbitrary::r#gen::<MockRepository>(1);
+            let mut cache = memory(&repo);
+            let patch = Patch::new(
+                Title::new("Patch").unwrap(),
+                MergeTarget::Delegates,
+                revision(),
+            );
+            let id = PatchId::from(arbitrary::oid());
+            cache.update(&cache.rid(), &id, &patch).unwrap();
+
+            let mut json = serde_json::to_value(&patch).unwrap();
+            let object = json.as_object_mut().unwrap();
+            match &state {
+                Some(state) => object.insert("state".to_owned(), state.clone()),
+                None => object.remove("state"),
+            };
+            insert_json(&cache, &PatchId::from(arbitrary::oid()), &json);
+
+            // Counting fails, with the same error as before.
+            let err = cache.counts().unwrap_err();
+            match state {
+                Some(_) => assert!(matches!(err, super::Error::Json(_)), "{err}"),
+                None => assert!(matches!(err, super::Error::Sql(_)), "{err}"),
+            }
+            assert_eq!(
+                err.to_string(),
+                grouped_counts(&cache).unwrap_err().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn counts_query_plan() {
+        let repo = arbitrary::r#gen::<MockRepository>(1);
+        let cache = memory(&repo);
+
+        // Grouping needs a temporary B-tree, which shows the check below finds one.
+        let plan = query_plan(&cache, GROUPED_COUNTS);
+        assert!(
+            plan.iter().any(|d| d.contains("USE TEMP B-TREE")),
+            "{plan:?}"
+        );
+
+        for statement in [query::COUNTS, query::COUNTS_OTHER] {
+            let plan = query_plan(&cache, statement);
+            assert!(!plan.is_empty());
+            assert!(
+                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{statement}: {plan:?}"
+            );
+        }
     }
 
     #[test]

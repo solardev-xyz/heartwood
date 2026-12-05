@@ -585,19 +585,114 @@ mod query {
         })
     }
 
+    /// Count a repository's issues by status in one row.
+    ///
+    /// Each count is a `COUNT(*)` with a `FILTER` on a known status, and there is no
+    /// `GROUP BY`, so SQLite computes them in a single pass over the repository's rows
+    /// with constant temporary state. Its query plan is only
+    /// `SEARCH issues USING INDEX ix_issues_repo_id (repo=?)`, with no
+    /// `USE TEMP B-TREE`: no sorter has to hold the issues' JSON, in memory or in a
+    /// temporary file. A `GROUP BY` on the status needed one, of the size of all the
+    /// repository's issues.
+    pub(super) const COUNTS: &str = "SELECT
+             COUNT(*) AS total,
+             COUNT(*) FILTER (WHERE issue->>'$.state.status' = 'open') AS open,
+             COUNT(*) FILTER (WHERE issue->>'$.state.status' = 'closed') AS closed
+         FROM issues
+         WHERE repo = ?1";
+
+    /// The state of each of a repository's issues whose status none of the filters
+    /// in [`COUNTS`] matches. Its query plan has no `USE TEMP B-TREE` either.
+    pub(super) const COUNTS_OTHER: &str = "SELECT issue->'$.state' AS state
+         FROM issues
+         WHERE repo = ?1
+         AND (issue->>'$.state.status' IS NULL
+              OR issue->>'$.state.status' NOT IN ('open', 'closed'))";
+
     pub(super) fn counts(
         db: &sql::ConnectionThreadSafe,
         rid: &RepoId,
     ) -> Result<IssueCounts, Error> {
-        let mut stmt = db.prepare(
-            "SELECT
-                 issue->'$.state' AS state,
-                 COUNT(*) AS count
-             FROM issues
-             WHERE repo = ?1
-             GROUP BY issue->'$.state.status'",
-        )?;
+        let mut stmt = db.prepare(COUNTS)?;
         stmt.bind((1, rid))?;
+
+        let (total, counts) = match stmt.into_iter().next().transpose()? {
+            // An aggregate without `GROUP BY` always returns one row.
+            None => (0, IssueCounts::default()),
+            Some(row) => {
+                let count = |column: &str| row.try_read::<i64, _>(column).map(|n| n as usize);
+                let counts = IssueCounts {
+                    open: count("open")?,
+                    closed: count("closed")?,
+                };
+                (count("total")?, counts)
+            }
+        };
+        if total == counts.total() {
+            return Ok(counts);
+        }
+
+        // Some issues have a status that none of the filters matches. Parse their state,
+        // as counting did before, so that an unknown status fails with the same error.
+        let mut stmt = db.prepare(COUNTS_OTHER)?;
+        stmt.bind((1, rid))?;
+
+        stmt.into_iter().try_fold(counts, |mut counts, row| {
+            let row = row?;
+            let status = serde_json::from_str::<State>(row.try_read::<&str, _>("state")?)?;
+            match status {
+                State::Closed { .. } => counts.closed += 1,
+                State::Open => counts.open += 1,
+            }
+            Ok(counts)
+        })
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::str::FromStr;
+
+    use radicle_cob::ObjectId;
+    use sqlite as sql;
+
+    use crate::cob::cache::{Store, Update, Write};
+    use crate::cob::migrate;
+    use crate::cob::store::access::ReadOnly;
+    use crate::cob::thread::Thread;
+    use crate::issue::{CloseReason, Issue, IssueCounts, IssueId, State};
+    use crate::prelude::RepoId;
+    use crate::storage::HasRepoId as _;
+    use crate::test::arbitrary;
+    use crate::test::storage::MockRepository;
+
+    use super::{Cache, Issues, query};
+
+    /// The statement that counted issues before, grouping them by status.
+    const GROUPED_COUNTS: &str = "SELECT
+             issue->'$.state' AS state,
+             COUNT(*) AS count
+         FROM issues
+         WHERE repo = ?1
+         GROUP BY issue->'$.state.status'";
+
+    fn memory<'a>(store: &'a MockRepository) -> Cache<'a, MockRepository, ReadOnly, Store<Write>> {
+        let store = super::super::Issues::open(store, ReadOnly).unwrap();
+        let cache = Store::<Write>::memory()
+            .unwrap()
+            .with_migrations(migrate::ignore)
+            .unwrap();
+        Cache { store, cache }
+    }
+
+    /// Count the issues as before, with [`GROUPED_COUNTS`].
+    fn grouped_counts(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+    ) -> Result<IssueCounts, super::Error> {
+        let mut stmt = cache.cache.db.prepare(GROUPED_COUNTS)?;
+        stmt.bind((1, &cache.rid()))?;
 
         stmt.into_iter()
             .try_fold(IssueCounts::default(), |mut counts, row| {
@@ -611,34 +706,39 @@ mod query {
                 Ok(counts)
             })
     }
-}
 
-#[allow(clippy::unwrap_used)]
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::str::FromStr;
-
-    use radicle_cob::ObjectId;
-
-    use crate::cob::cache::{Store, Update, Write};
-    use crate::cob::migrate;
-    use crate::cob::store::access::ReadOnly;
-    use crate::cob::thread::Thread;
-    use crate::issue::{CloseReason, Issue, IssueCounts, IssueId, State};
-    use crate::storage::HasRepoId as _;
-    use crate::test::arbitrary;
-    use crate::test::storage::MockRepository;
-
-    use super::{Cache, Issues};
-
-    fn memory<'a>(store: &'a MockRepository) -> Cache<'a, MockRepository, ReadOnly, Store<Write>> {
-        let store = super::super::Issues::open(store, ReadOnly).unwrap();
-        let cache = Store::<Write>::memory()
-            .unwrap()
-            .with_migrations(migrate::ignore)
+    /// Insert an issue as raw JSON, bypassing its serialization.
+    fn insert_json(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+        id: &IssueId,
+        issue: &serde_json::Value,
+    ) {
+        let mut stmt = cache
+            .cache
+            .db
+            .prepare("INSERT INTO issues (id, repo, issue) VALUES (?1, ?2, ?3)")
             .unwrap();
-        Cache { store, cache }
+        stmt.bind((1, sql::Value::String(id.to_string()))).unwrap();
+        stmt.bind((2, &cache.rid())).unwrap();
+        stmt.bind((3, sql::Value::String(issue.to_string())))
+            .unwrap();
+        stmt.next().unwrap();
+    }
+
+    /// The `detail` column of the statement's query plan.
+    fn query_plan(
+        cache: &Cache<'_, MockRepository, ReadOnly, Store<Write>>,
+        statement: &str,
+    ) -> Vec<String> {
+        let mut stmt = cache
+            .cache
+            .db
+            .prepare(format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        stmt.bind((1, &cache.rid())).unwrap();
+        stmt.into_iter()
+            .map(|row| row.unwrap().read::<&str, _>("detail").to_owned())
+            .collect()
     }
 
     #[test]
@@ -702,6 +802,105 @@ mod tests {
                 closed: closed_ids.len()
             }
         );
+    }
+
+    #[test]
+    fn counts_every_state() {
+        let repo = arbitrary::r#gen::<MockRepository>(1);
+        let mut cache = memory(&repo);
+        let states = [
+            State::Open,
+            State::Closed {
+                reason: CloseReason::Solved,
+            },
+            State::Closed {
+                reason: CloseReason::Other,
+            },
+        ];
+        let issue = |state: &State| Issue {
+            state: *state,
+            ..Issue::new(Thread::default())
+        };
+
+        // One issue in the first state, two in the second, and so on.
+        for (i, state) in states.iter().enumerate() {
+            for _ in 0..=i {
+                let id = IssueId::from(arbitrary::oid());
+                cache.update(&cache.rid(), &id, &issue(state)).unwrap();
+            }
+        }
+        // Issues of another repository aren't counted.
+        let other = arbitrary::r#gen::<RepoId>(1);
+        for state in &states {
+            let id = IssueId::from(arbitrary::oid());
+            cache.update(&other, &id, &issue(state)).unwrap();
+        }
+
+        let counts = IssueCounts {
+            open: 1,
+            closed: 2 + 3,
+        };
+        assert_eq!(cache.counts().unwrap(), counts);
+        assert_eq!(grouped_counts(&cache).unwrap(), counts);
+    }
+
+    #[test]
+    fn counts_unknown_status() {
+        // An unknown status, a status that isn't a string, and no state at all.
+        let states = [
+            Some(serde_json::json!({ "status": "unknown" })),
+            Some(serde_json::json!({ "status": 1 })),
+            None,
+        ];
+
+        for state in states {
+            let repo = arbitrary::r#gen::<MockRepository>(1);
+            let mut cache = memory(&repo);
+            let issue = Issue::new(Thread::default());
+            let id = IssueId::from(arbitrary::oid());
+            cache.update(&cache.rid(), &id, &issue).unwrap();
+
+            let mut json = serde_json::to_value(&issue).unwrap();
+            let object = json.as_object_mut().unwrap();
+            match &state {
+                Some(state) => object.insert("state".to_owned(), state.clone()),
+                None => object.remove("state"),
+            };
+            insert_json(&cache, &IssueId::from(arbitrary::oid()), &json);
+
+            // Counting fails, with the same error as before.
+            let err = cache.counts().unwrap_err();
+            match state {
+                Some(_) => assert!(matches!(err, super::Error::Json(_)), "{err}"),
+                None => assert!(matches!(err, super::Error::Sql(_)), "{err}"),
+            }
+            assert_eq!(
+                err.to_string(),
+                grouped_counts(&cache).unwrap_err().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn counts_query_plan() {
+        let repo = arbitrary::r#gen::<MockRepository>(1);
+        let cache = memory(&repo);
+
+        // Grouping needs a temporary B-tree, which shows the check below finds one.
+        let plan = query_plan(&cache, GROUPED_COUNTS);
+        assert!(
+            plan.iter().any(|d| d.contains("USE TEMP B-TREE")),
+            "{plan:?}"
+        );
+
+        for statement in [query::COUNTS, query::COUNTS_OTHER] {
+            let plan = query_plan(&cache, statement);
+            assert!(!plan.is_empty());
+            assert!(
+                !plan.iter().any(|d| d.contains("TEMP B-TREE")),
+                "{statement}: {plan:?}"
+            );
+        }
     }
 
     #[test]
