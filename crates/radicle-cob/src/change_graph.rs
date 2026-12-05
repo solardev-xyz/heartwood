@@ -214,16 +214,13 @@ impl ChangeGraph {
         // A commit that doesn't load: the store's failure, or left out. One
         // with no manifest isn't a change, whatever else fails first in it
         // (a commit of code may have no signature), and one with a manifest
-        // is a change that doesn't parse.
+        // is a change that doesn't parse, whether its manifest does or not.
         let skip = |id: Oid, e: &S::LoadError, skipped: &mut Vec<Skipped>| {
             let reason = e.to_string();
             let unloaded = match S::unloaded(e) {
                 Unloaded::Malformed => match storage.manifest_of(&id) {
                     Ok(_) => Unloaded::Malformed,
-                    Err(e) => match S::unloaded(&e) {
-                        Unloaded::Unreadable => Unloaded::Unreadable,
-                        _ => Unloaded::NotAChange,
-                    },
+                    Err(e) => S::unloaded(&e),
                 },
                 unloaded => unloaded,
             };
