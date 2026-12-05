@@ -35,9 +35,11 @@ pub struct Limits {
     pub bytes: u64,
 }
 
-/// Why a COB doesn't load strictly: any change that doesn't load, or that a
-/// lenient load would leave out, fails it, rather than leaving a partial
-/// object.
+/// Why a COB doesn't load strictly: a change that doesn't load from the
+/// store, or isn't of the COB, or a history past its [`Limits`], fails it,
+/// rather than leaving a partial object. So does a root whose signature
+/// doesn't verify, or that doesn't initialize the object
+/// ([`StrictError::Evaluate`]), as it fails [`crate::get`].
 #[derive(Debug, thiserror::Error)]
 pub enum StrictError {
     #[error("change {id} doesn't load: {reason}")]
@@ -48,12 +50,50 @@ pub enum StrictError {
     Foreign(Oid),
     #[error("change {id} is of the type {typename}, not the COB's")]
     Type { id: Oid, typename: TypeName },
-    #[error("change {id} is discarded: {reason}")]
-    Discarded { id: EntryId, reason: String },
     #[error(transparent)]
     Evaluate(#[from] EvaluateError),
     #[error("the COB's load was stopped")]
     Stopped,
+}
+
+/// A change a strict evaluation left out of its object, with every change
+/// after it on its branch, as [`crate::get`] leaves it out: its signature
+/// doesn't verify, or its actions don't apply.
+#[derive(Debug)]
+pub struct Discarded {
+    /// The change.
+    pub id: EntryId,
+    /// Why it was left out.
+    pub why: Discard,
+}
+
+/// Why a change was left out.
+#[derive(Debug)]
+pub enum Discard {
+    /// Its signature doesn't verify.
+    Signature,
+    /// Its actions don't apply: the object's own error, whole, so that the
+    /// caller can tell a history that is invalid from a store that failed
+    /// to read.
+    Apply(Box<dyn std::error::Error + Send + Sync + 'static>),
+}
+
+impl std::fmt::Display for Discard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signature => f.write_str("its signature doesn't verify"),
+            Self::Apply(e) => write!(f, "its actions don't apply: {e}"),
+        }
+    }
+}
+
+/// A COB a strict load evaluated: the object, and the changes left out of
+/// it, in the order they were met, each with the changes after it on its
+/// branch.
+#[derive(Debug)]
+pub struct Strict<T> {
+    pub object: CollaborativeObject<T>,
+    pub discarded: Vec<Discarded>,
 }
 
 /// The graph of changes for a particular collaborative object
@@ -232,15 +272,16 @@ impl ChangeGraph {
         }))
     }
 
-    /// Evaluates the graph strictly: a change whose signature is invalid, or
-    /// whose actions don't apply, fails the evaluation, where
-    /// [`ChangeGraph::evaluate`] would leave its branch out. `stop` is asked
-    /// before each change.
+    /// Evaluates the graph strictly, within the changes [`Self::load_strict`]
+    /// loaded: as [`ChangeGraph::evaluate`] does, a change whose signature is
+    /// invalid, or whose actions don't apply, is left out with its branch,
+    /// but each is reported, with the object's own error. `stop` is asked
+    /// before each change: once it says so, the evaluation fails.
     pub(crate) fn evaluate_strict<S, T: Evaluate<S>>(
         mut self,
         store: &S,
         stop: &dyn Fn() -> bool,
-    ) -> Result<CollaborativeObject<T>, StrictError> {
+    ) -> Result<Strict<T>, StrictError> {
         let root = *self.object_id;
         let root = self
             .graph
@@ -255,29 +296,27 @@ impl ChangeGraph {
         let manifest = root.manifest.clone();
         let root = root.id;
 
-        let mut failure = None;
+        let mut stopped = false;
+        let mut discarded = Vec::new();
         self.graph.prune_by(
             &children,
             |_, entry, siblings| {
-                // Once one change has failed, nothing more is applied.
-                if failure.is_some() {
-                    return ControlFlow::Break(());
-                }
-                if stop() {
-                    failure = Some(StrictError::Stopped);
+                // Once stopped, nothing more is applied.
+                if stopped || stop() {
+                    stopped = true;
                     return ControlFlow::Break(());
                 }
                 if !entry.valid_signatures() {
-                    failure = Some(StrictError::Discarded {
+                    discarded.push(Discarded {
                         id: entry.id,
-                        reason: "its signature is invalid".to_owned(),
+                        why: Discard::Signature,
                     });
                     return ControlFlow::Break(());
                 }
                 if let Err(err) = object.apply(entry, siblings.map(|(k, n)| (k, &n.value)), store) {
-                    failure = Some(StrictError::Discarded {
+                    discarded.push(Discarded {
                         id: entry.id,
-                        reason: err.to_string(),
+                        why: Discard::Apply(Box::new(err)),
                     });
                     return ControlFlow::Break(());
                 }
@@ -285,14 +324,17 @@ impl ChangeGraph {
             },
             Self::chronological,
         );
-        if let Some(failure) = failure {
-            return Err(failure);
+        if stopped {
+            return Err(StrictError::Stopped);
         }
-        Ok(CollaborativeObject {
-            manifest,
-            object,
-            history: History::new(root, self.graph),
-            id: self.object_id,
+        Ok(Strict {
+            object: CollaborativeObject {
+                manifest,
+                object,
+                history: History::new(root, self.graph),
+                id: self.object_id,
+            },
+            discarded,
         })
     }
 

@@ -16,9 +16,13 @@
 //!   within is not staged, and runs again.
 //! - **The cache rebuild** takes each COB's tips from its remotes' verified
 //!   signed refs alone, scanned into a worklist first, and loads it
-//!   strictly, within [`cache::LIMITS`]: a COB that doesn't load, whatever
-//!   heartwood's own load would leave out of it, quarantines its
-//!   repository's cache.
+//!   strictly, within [`cache::LIMITS`]: a COB that doesn't load from the
+//!   store quarantines its repository's cache. A history heartwood's own
+//!   load judges invalid, a change whose signature doesn't verify or whose
+//!   actions don't apply, is left out as heartwood leaves it out, and
+//!   reported ([`Did::left_out`], [`Report::left_out`]): it is the
+//!   history's, the same on every node that holds it, not a failure of the
+//!   repository's data.
 //! - **The escape.** A unit a process ended during
 //!   ([`State::interrupted`]) runs again in its smallest form: one ref at a
 //!   time for the refs that namespace unit held, one remote and one COB tip
@@ -185,6 +189,12 @@ pub struct Report {
     pub resigned: Vec<RepoId>,
     /// COB caches rebuilt and published.
     pub caches: usize,
+    /// How many COBs the cache rebuilds left out of their rows this run,
+    /// whole or in part, as invalid, as heartwood's own load leaves them out
+    /// ([`cache::LeftOut`]). Their repositories aren't quarantined for them.
+    pub left_out: usize,
+    /// The first of them, with their repositories, at most [`REPORTED`].
+    pub left_out_first: Vec<(RepoId, cache::LeftOut)>,
     /// The repositories this run quarantined.
     pub newly_quarantined: Vec<RepoId>,
     /// How many repositories are quarantined, in all.
@@ -401,6 +411,21 @@ pub struct Did {
     pub resigned: bool,
     /// Whether it published a rebuilt cache.
     pub cache: bool,
+    /// How many COBs its cache rebuild left out of their rows, whole or in
+    /// part, as invalid ([`cache::LeftOut`]).
+    pub left_out: usize,
+    /// The first of them, at most [`REPORTED`].
+    pub left_out_first: Vec<cache::LeftOut>,
+}
+
+impl Did {
+    /// Counts `left_out`, and keeps it among the first.
+    fn left_out(&mut self, left_out: cache::LeftOut) {
+        self.left_out += 1;
+        if self.left_out_first.len() < REPORTED {
+            self.left_out_first.push(left_out);
+        }
+    }
 }
 
 /// The repair of one repository, one unit a [`step`](Self::step): its ref
@@ -846,19 +871,22 @@ impl Repair {
                     let stop = cx.stop;
                     let ran = cx.unit(&unit, |state| {
                         let stopped = || stop.now().is_some();
-                        let row = match cached(cache::materialize(repo, state, kind, id, &stopped))?
-                        {
-                            Ok(Cached::Done(row)) => row,
-                            Ok(Cached::Stopped) => return Ok(Ok(Cached::Stopped)),
-                            Err(evidence) => return Ok(Err(evidence)),
-                        };
-                        if let Some(row) = row {
-                            state.stage_row(&rid, &row)?;
+                        let materialized =
+                            match cached(cache::materialize(repo, state, kind, id, &stopped))? {
+                                Ok(Cached::Done(materialized)) => materialized,
+                                Ok(Cached::Stopped) => return Ok(Ok(Cached::Stopped)),
+                                Err(evidence) => return Ok(Err(evidence)),
+                            };
+                        if let Some(row) = &materialized.row {
+                            state.stage_row(&rid, row)?;
                         }
-                        Ok(Ok(Cached::Done(())))
+                        Ok(Ok(Cached::Done(materialized.left_out)))
                     })?;
                     let ending = match ran {
-                        Ran::Done(Cached::Done(())) => {
+                        Ran::Done(Cached::Done(left_out)) => {
+                            if let Some(left_out) = left_out {
+                                self.did.left_out(left_out);
+                            }
                             batch.ids.pop_front();
                             batch.at.after = Some(id);
                             batch.taken += 1;
@@ -1064,6 +1092,8 @@ pub fn run<S: crypto::Signer>(
         namespaces: 0,
         resigned: Vec::new(),
         caches: 0,
+        left_out: 0,
+        left_out_first: Vec::new(),
         newly_quarantined: Vec::new(),
         quarantined: 0,
         first: Vec::new(),
@@ -1133,6 +1163,12 @@ fn run_units<S: crypto::Signer>(
             report.resigned.push(rid);
         }
         report.caches += usize::from(did.cache);
+        report.left_out += did.left_out;
+        for left_out in &did.left_out_first {
+            if report.left_out_first.len() < REPORTED {
+                report.left_out_first.push((rid, left_out.clone()));
+            }
+        }
         if let Some(ending) = ending {
             return Ok(ending);
         }
@@ -1557,6 +1593,8 @@ mod tests {
                 namespaces: 1,
                 resigned: vec![rid],
                 caches: 1,
+                left_out: 0,
+                left_out_first: vec![],
                 newly_quarantined: vec![],
                 quarantined: 0,
                 first: vec![],
@@ -2085,6 +2123,108 @@ mod tests {
         let live = f.live(other);
         assert_eq!(live.len(), 1);
         assert_eq!(live, written_all(&f.storage().repository(other).unwrap()));
+    }
+
+    /// A change of the issue `id` by `signer`, under its namespace, after
+    /// `tips`, taking `actions`, or its root, if `tips` is empty: past the
+    /// typed API, which refuses an action that doesn't apply. Its namespace is
+    /// signed. The change's ID.
+    fn issue_change(
+        repo: &Repository,
+        signer: &SigningKey,
+        id: Option<ObjectId>,
+        tips: Vec<Oid>,
+        actions: &[issue::Action],
+    ) -> Oid {
+        use crate::cob::change::Storage as _;
+        use crate::cob::object::Storage as _;
+        use crate::storage::SignRepository as _;
+
+        let contents = actions
+            .iter()
+            .map(|action| serde_json::to_vec(action).unwrap())
+            .collect::<Vec<_>>();
+        let entry = repo
+            .store(
+                Some(repo.identity_head().unwrap()),
+                vec![],
+                signer,
+                cob::change::Template {
+                    type_name: issue::TYPENAME.clone(),
+                    tips,
+                    message: "A change".to_owned(),
+                    embeds: vec![],
+                    contents: nonempty::NonEmpty::from_vec(contents).unwrap(),
+                },
+            )
+            .unwrap();
+        let id = id.unwrap_or_else(|| ObjectId::from(entry.id));
+        repo.update(signer.public_key(), &issue::TYPENAME, &id, &entry.id)
+            .unwrap();
+        repo.sign_refs(signer).unwrap();
+        entry.id
+    }
+
+    #[test]
+    // A dirty start over a repository whose COB history heartwood's own load
+    // judges invalid, as heartwood's own repository's is: an issue whose root
+    // change carries a label its author, no delegate, may not give, and a
+    // label the same author gives another issue. heartwood leaves out the
+    // first issue, and the second's label; the rebuild publishes the cache
+    // heartwood writes, reports both, and quarantines nothing.
+    fn a_history_heartwood_leaves_out_is_reported_and_quarantines_nothing() {
+        let f = fixture();
+        let rid = f.rid();
+        let repo = f.repo();
+        let bob = SigningKey::mock(84);
+        let label = issue::Action::Label {
+            labels: [cob::Label::new("bug").unwrap()].into(),
+        };
+        let description = issue::Action::Comment {
+            body: "Bob's issue".to_owned(),
+            reply_to: None,
+            embeds: vec![],
+        };
+        let bobs = ObjectId::from(issue_change(
+            &repo,
+            &bob,
+            None,
+            vec![],
+            &[description, label.clone()],
+        ));
+        let alices = f.ids(Cob::Issue)[0];
+        let tip = repo
+            .backend
+            .refname_to_id(&format!(
+                "refs/namespaces/{}/refs/cobs/{}/{alices}",
+                f.nid(),
+                issue::TYPENAME.as_str()
+            ))
+            .unwrap();
+        let labelled = issue_change(&repo, &bob, Some(alices), vec![tip.into()], &[label]);
+        let expected = written_all(&repo);
+        assert!(!expected.contains_key(&(Cob::Issue, bobs.to_string())));
+        assert!(!expected[&(Cob::Issue, alices.to_string())].contains("bug"));
+
+        let report = f.run_as_alice(&Log::default());
+        assert_eq!(report.ending, Ending::Done);
+        assert!(report.newly_quarantined.is_empty());
+        assert_eq!((report.quarantined, report.caches), (0, 1));
+        assert_eq!(f.live(rid), expected);
+        assert_eq!(report.left_out, 2);
+        let mut left_out = report
+            .left_out_first
+            .iter()
+            .map(|(r, l)| (*r, l.id, l.whole, l.first))
+            .collect::<Vec<_>>();
+        left_out.sort();
+        let mut want = vec![(rid, bobs, true, *bobs), (rid, alices, false, labelled)];
+        want.sort();
+        assert_eq!(left_out, want);
+        // Nothing of it stays for the next start: the next dirty one
+        // reports it again, and quarantines nothing either.
+        let report = f.run_as_alice(&Log::default());
+        assert_eq!((report.left_out, report.quarantined), (2, 0));
     }
 
     #[test]

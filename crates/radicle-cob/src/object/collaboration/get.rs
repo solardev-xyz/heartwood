@@ -2,7 +2,7 @@
 
 use oid::Oid;
 
-use crate::change_graph::{ChangeGraph, Limits, StrictError};
+use crate::change_graph::{ChangeGraph, Limits, Strict, StrictError};
 use crate::{CollaborativeObject, Evaluate, ObjectId, TypeName};
 
 use super::error;
@@ -43,12 +43,15 @@ where
 /// Get a [`CollaborativeObject`] strictly, from the changes `tips` reach
 /// alone, within `limits`, if it exists.
 ///
-/// Where [`get`] leaves out a change that doesn't load, or a branch whose
-/// signature is invalid or whose actions don't apply, this fails, so a
+/// Where [`get`] leaves out a change that doesn't load, this fails, so a
 /// caller never takes a partial object for the whole one. So does a change
-/// of another type, or another object's history among `tips`. `stop` is
-/// asked before each change: once it says so, the load fails with
-/// [`StrictError::Stopped`]. `None` if `tips` is empty.
+/// of another type, or another object's history among `tips`, and a root
+/// that [`get`] fails on too: its signature doesn't verify, or it doesn't
+/// initialize the object. A change whose signature is invalid or whose
+/// actions don't apply is left out with its branch, as [`get`] leaves it
+/// out, and reported in [`Strict::discarded`]. `stop` is asked before each
+/// change: once it says so, the load fails with [`StrictError::Stopped`].
+/// `None` if `tips` is empty.
 pub fn get_strict<T, S>(
     storage: &S,
     typename: &TypeName,
@@ -56,7 +59,7 @@ pub fn get_strict<T, S>(
     tips: &[Oid],
     limits: &Limits,
     stop: &dyn Fn() -> bool,
-) -> Result<Option<CollaborativeObject<T>>, StrictError>
+) -> Result<Option<Strict<T>>, StrictError>
 where
     T: Evaluate<S>,
     S: crate::change::Storage<

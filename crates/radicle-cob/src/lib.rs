@@ -74,7 +74,7 @@ pub use backend::git;
 pub use backend::stable;
 
 mod change_graph;
-pub use change_graph::{Limits, StrictError};
+pub use change_graph::{Discard, Discarded, EvaluateError, Limits, Strict, StrictError};
 mod trailers;
 
 pub mod change;
