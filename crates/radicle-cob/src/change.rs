@@ -3,7 +3,7 @@
 use oid::Oid;
 
 pub mod store;
-pub use store::{Contents, EntryId, Storage, Template, Timestamp};
+pub use store::{Contents, EntryId, Storage, Template, Timestamp, Unloaded};
 
 use crate::signatures::ExtendedSignature;
 

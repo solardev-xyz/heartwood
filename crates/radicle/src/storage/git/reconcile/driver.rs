@@ -16,13 +16,14 @@
 //!   within is not staged, and runs again.
 //! - **The cache rebuild** takes each COB's tips from its remotes' verified
 //!   signed refs alone, scanned into a worklist first, and loads it
-//!   strictly, within [`cache::LIMITS`]: a COB that doesn't load from the
-//!   store quarantines its repository's cache. A history heartwood's own
-//!   load judges invalid, a change whose signature doesn't verify or whose
-//!   actions don't apply, is left out as heartwood leaves it out, and
-//!   reported ([`Did::left_out`], [`Report::left_out`]): it is the
-//!   history's, the same on every node that holds it, not a failure of the
-//!   repository's data.
+//!   strictly, within [`cache::LIMITS`]: a COB the store fails to read
+//!   quarantines its repository's cache, and so does one past the limits.
+//!   What heartwood's own load leaves out as the history's (a commit that
+//!   doesn't load as a change, a change whose signature doesn't verify or
+//!   whose actions don't apply, a COB whose root is so) is left out as
+//!   heartwood leaves it out, and reported ([`Did::left_out`],
+//!   [`Report::left_out`]): it is the history's, the same on every node that
+//!   holds it, not a failure of the repository's data.
 //! - **The escape.** A unit a process ended during
 //!   ([`State::interrupted`]) runs again in its smallest form: one ref at a
 //!   time for the refs that namespace unit held, one remote and one COB tip
@@ -2064,7 +2065,7 @@ mod tests {
     #[test]
     fn a_unit_that_fails_quarantines_its_repository_and_the_run_goes_on() {
         let f = fixture();
-        let (rid, nid) = (f.rid(), f.nid());
+        let rid = f.rid();
         let other = {
             crate::storage::git::transport::local::register(f.storage().clone());
             let (working, _) = fixtures::repository(f.alice.root.join("other"));
@@ -2085,22 +2086,21 @@ mod tests {
             &f.alice.signer,
             ["Elsewhere"],
         );
-        // The first issue's ref points at a blob.
+        // The first issue's root no longer matches its hash, as a disk that
+        // corrupted it would leave it: the store fails to read it.
         let issues = f.ids(Cob::Issue);
         let repo = f.repo();
-        let blob = repo.backend.blob(b"not a COB").unwrap();
-        repo.backend
-            .reference(
-                &format!(
-                    "refs/namespaces/{nid}/refs/cobs/{}/{}",
-                    issue::TYPENAME.as_str(),
-                    issues[0]
-                ),
-                blob,
-                true,
-                "test",
-            )
-            .unwrap();
+        let objects = repo.backend.path().join("objects");
+        let loose = |oid: String| objects.join(&oid[..2]).join(&oid[2..]);
+        let root = loose(issues[0].to_string());
+        assert!(root.exists(), "the issue's root is a loose object");
+        let blob = repo.backend.blob(b"not the issue").unwrap();
+        let bytes = fs::read(loose(blob.to_string())).unwrap();
+        let mut permissions = fs::metadata(&root).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&root, permissions).unwrap();
+        fs::write(&root, bytes).unwrap();
 
         let report = f.run_as_alice(&Log::default());
         assert_eq!(report.ending, Ending::Done);

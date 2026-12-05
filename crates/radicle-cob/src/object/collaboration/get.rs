@@ -43,18 +43,23 @@ where
 /// Get a [`CollaborativeObject`] strictly, from the changes `tips` reach
 /// alone, within `limits`, if it exists.
 ///
-/// Where [`get`] leaves out a change that doesn't load, this fails, so a
-/// caller never takes a partial object for the whole one. So does a change
-/// of another type, or another object's history among `tips`, and a root
-/// that [`get`] fails on too: its signature doesn't verify, or it doesn't
-/// initialize the object. A change whose signature is invalid or whose
-/// actions don't apply is left out with its branch, as [`get`] leaves it
-/// out, and reported in [`Strict::discarded`]. `stop` is asked before each
-/// change: once it says so, the load fails with [`StrictError::Stopped`].
-/// `None` if `tips` is empty.
+/// It is what [`get`] gives from the same tips, but for what the store fails
+/// to read: a commit `tips` reach that the store can't read fails it, where
+/// [`get`] would leave it out, so a caller never takes a partial object for
+/// the whole one. What [`get`] leaves out, as the history's own, is left
+/// out and reported:
+/// - a commit that doesn't load as a change, though the store reads it
+///   ([`Strict::skipped`]);
+/// - a change whose signature is invalid or whose actions don't apply, with
+///   its branch ([`Strict::discarded`]).
+///
+/// A root that [`get`] fails on fails it too ([`StrictError::Evaluate`]): it
+/// isn't among the changes `tips` reach, or its signature doesn't verify,
+/// or it doesn't initialize the object. So does a history past `limits`.
+/// `stop` is asked before each change: once it says so, the load fails with
+/// [`StrictError::Stopped`]. `None` if `tips` is empty.
 pub fn get_strict<T, S>(
     storage: &S,
-    typename: &TypeName,
     oid: &ObjectId,
     tips: &[Oid],
     limits: &Limits,
@@ -69,8 +74,9 @@ where
             Signature = crypto::Signature,
         >,
 {
-    let Some(graph) = ChangeGraph::load_strict(storage, tips, typename, oid, limits, stop)? else {
+    if tips.is_empty() {
         return Ok(None);
-    };
-    graph.evaluate_strict(storage, stop).map(Some)
+    }
+    let (graph, skipped) = ChangeGraph::load_strict(storage, tips, oid, limits, stop)?;
+    graph.evaluate_strict(storage, skipped, stop).map(Some)
 }

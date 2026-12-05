@@ -10,18 +10,27 @@
 //!    verified signed refs name is never read, and signed refs larger than
 //!    [`MAX_SIGNED_REFS`] fail the scan before they are.
 //! 2. **Batches** page the worklist by kind and ID. Each COB is loaded
-//!    strictly from its tips, within [`LIMITS`] ([`materialize`]): a change
-//!    that doesn't load from the store, or isn't of the COB, fails it, and so
-//!    does a history past the limits or a read of the store that fails while
-//!    its actions apply, rather than leaving a partial row.
+//!    strictly from its tips, within [`LIMITS`] ([`materialize`]): a commit
+//!    its tips reach that the store fails to read fails it (I/O, an object
+//!    that is missing or whose hash doesn't match, memory), and so does a
+//!    history past the limits or a read that fails while its actions apply,
+//!    rather than leaving a partial row.
 //!
-//!    A history that is invalid as heartwood's own load judges it is not a
-//!    failure: heartwood leaves it out, on a fetch, in `write_all` and in its
-//!    listings, and so does the rebuild. A change whose signature doesn't
-//!    verify, or whose actions don't apply (one its author isn't authorized
-//!    for among them), is left out with its branch, and a COB whose root
-//!    change is so has no row. Each is reported ([`LeftOut`]), with the
-//!    first change and why.
+//!    Otherwise the row is heartwood's own, from the same tips: what
+//!    heartwood's load leaves out, as the history's, on a fetch, in
+//!    `write_all` and in its listings, the rebuild leaves out too, never a
+//!    failure:
+//!    - a commit that isn't a change (a revision's commit, which an older
+//!      change names as a parent with no trailer), or a change that doesn't
+//!      parse, with the commits it names as parents;
+//!    - a change whose signature doesn't verify, or whose actions don't
+//!      apply (one its author isn't authorized for among them), with its
+//!      branch;
+//!    - a whole COB whose root is so, or isn't among the changes its tips
+//!      reach: it has no row.
+//!
+//!    Each but a commit that isn't a change is reported ([`LeftOut`]), with
+//!    the first and why.
 //!
 //!    Each row is staged as it is made, and the batch's checkpoint after
 //!    them ([`batch`]).
@@ -222,6 +231,12 @@ pub enum Why {
     Signature,
     /// Its actions don't apply, under the COB's rules.
     Actions,
+    /// It doesn't parse as a change: its manifest, signature, trailers or
+    /// contents are malformed.
+    Malformed,
+    /// The COB's history has no root among the changes its tips reach:
+    /// heartwood's own load finds none, and gives no object.
+    Root,
 }
 
 impl Why {
@@ -230,6 +245,8 @@ impl Why {
         match self {
             Self::Signature => "signature",
             Self::Actions => "actions",
+            Self::Malformed => "malformed",
+            Self::Root => "root",
         }
     }
 }
@@ -477,49 +494,57 @@ pub fn materialize_within(
 ) -> Result<Materialized, Error> {
     let loaded = match kind {
         Kind::Issue => {
-            cob::get_strict::<issue::Issue, _>(repo, kind.typename(), &id, tips, limits, stop)
-                .map(|cob| cob.map(|cob| (capped(&cob.object.object, max_row), cob.discarded)))
+            cob::get_strict::<issue::Issue, _>(repo, &id, tips, limits, stop).map(|cob| {
+                cob.map(|cob| {
+                    let json = capped(&cob.object.object, max_row);
+                    (json, cob.discarded, cob.skipped)
+                })
+            })
         }
         Kind::Patch => {
-            cob::get_strict::<patch::Patch, _>(repo, kind.typename(), &id, tips, limits, stop)
-                .map(|cob| cob.map(|cob| (capped(&cob.object.object, max_row), cob.discarded)))
+            cob::get_strict::<patch::Patch, _>(repo, &id, tips, limits, stop).map(|cob| {
+                cob.map(|cob| {
+                    let json = capped(&cob.object.object, max_row);
+                    (json, cob.discarded, cob.skipped)
+                })
+            })
         }
     };
     let failed = |reason: String| Error::Cob { kind, id, reason };
-    let (json, discarded) = match loaded {
+    // The whole COB, left out: heartwood loads no object for it.
+    let whole = |first: git::Oid, why: Why, reason: String| {
+        Ok(Materialized {
+            row: None,
+            left_out: Some(LeftOut {
+                kind,
+                id,
+                whole: true,
+                changes: 1,
+                first,
+                why,
+                reason,
+            }),
+        })
+    };
+    let (json, discarded, skipped) = match loaded {
         Ok(Some(loaded)) => loaded,
         Ok(None) => return Ok(Materialized::default()),
         Err(cob::StrictError::Stopped) => return Err(Error::Stopped),
-        // The root's signature doesn't verify, or the root doesn't initialize
-        // the object for a reason of its own: heartwood loads no object, and
-        // there is no row.
+        // The root isn't among the changes the tips reach, or its signature
+        // doesn't verify, or it doesn't initialize the object for a reason
+        // of its own.
+        Err(cob::StrictError::Evaluate(cob::EvaluateError::MissingRoot(root))) => {
+            return whole(
+                root,
+                Why::Root,
+                "its history has no root among the changes its tips reach".to_owned(),
+            );
+        }
         Err(cob::StrictError::Evaluate(cob::EvaluateError::Signature(root))) => {
-            return Ok(Materialized {
-                row: None,
-                left_out: Some(LeftOut {
-                    kind,
-                    id,
-                    whole: true,
-                    changes: 1,
-                    first: root,
-                    why: Why::Signature,
-                    reason: cob::Discard::Signature.to_string(),
-                }),
-            });
+            return whole(root, Why::Signature, cob::Discard::Signature.to_string());
         }
         Err(cob::StrictError::Evaluate(cob::EvaluateError::Init(e))) if invalid(&*e) => {
-            return Ok(Materialized {
-                row: None,
-                left_out: Some(LeftOut {
-                    kind,
-                    id,
-                    whole: true,
-                    changes: 1,
-                    first: *id,
-                    why: Why::Actions,
-                    reason: format!("its actions don't apply: {e}"),
-                }),
-            });
+            return whole(*id, Why::Actions, format!("its actions don't apply: {e}"));
         }
         Err(e) => return Err(failed(e.to_string())),
     };
@@ -535,17 +560,31 @@ pub fn materialize_within(
         )));
     }
     let json = json.map_err(|e| failed(e.to_string()))?;
-    let left_out = discarded.first().map(|first| LeftOut {
+    // What was left out of the row, in the order it was met: a commit that
+    // isn't a change isn't of the history, and isn't reported.
+    let mut left = discarded
+        .iter()
+        .map(|d| {
+            let why = match d.why {
+                cob::Discard::Signature => Why::Signature,
+                cob::Discard::Apply(_) => Why::Actions,
+            };
+            (d.id, why, d.why.to_string())
+        })
+        .chain(
+            skipped
+                .iter()
+                .filter(|s| s.unloaded == cob::change::Unloaded::Malformed)
+                .map(|s| (s.id, Why::Malformed, s.reason.clone())),
+        );
+    let left_out = left.next().map(|(first, why, reason)| LeftOut {
         kind,
         id,
         whole: false,
-        changes: discarded.len(),
-        first: first.id,
-        why: match first.why {
-            cob::Discard::Signature => Why::Signature,
-            cob::Discard::Apply(_) => Why::Actions,
-        },
-        reason: first.why.to_string(),
+        changes: 1 + left.count(),
+        first,
+        why,
+        reason,
     });
     Ok(Materialized {
         row: Some(Row { kind, id, json }),
@@ -1161,12 +1200,16 @@ mod tests {
     }
 
     #[test]
-    fn a_cob_that_doesn_t_load_is_an_error() {
+    // A tip that isn't a change, a blob alice's signed refs name as the
+    // first issue's: heartwood's own load gives no object for the issue,
+    // and leaves it out. So does the rebuild: no row, reported, and the
+    // batch goes on, as `write_all` does. A tip the store doesn't have still
+    // fails the COB: it is the store's failure.
+    fn a_tip_that_isn_t_a_change_has_no_row() {
         let mut f = fixture();
         let rid = f.repo().id;
         let ids = f.ids(Kind::Issue);
         assert_eq!(ids.len(), 3);
-        // The first issue's ref points at a blob, and alice signs it.
         let blob = f.repo().backend.blob(b"not a COB").unwrap();
         let name = format!(
             "refs/namespaces/{}/refs/cobs/{}/{}",
@@ -1179,29 +1222,33 @@ mod tests {
             .reference(&name, blob, true, "test")
             .unwrap();
         f.repo().sign_refs(&f.alice.signer).unwrap();
+        let permissive = written_all(f.repo());
+        assert!(!permissive.contains_key(&(Kind::Issue, ids[0].to_string())));
         let version = f.version();
         f.state.begin(&rid, version).unwrap();
         f.scan();
-        assert!(matches!(
-            materialize(f.repo(), &f.state, Kind::Issue, ids[0], &|| false),
-            Err(Error::Cob {
-                kind: Kind::Issue,
-                ..
-            })
-        ));
-        assert!(matches!(
-            batch(
-                &f.alice.repo,
-                &mut f.state,
-                version,
-                &Checkpoint::default(),
-                BATCH_COBS,
-                &|| false,
-            ),
-            Err(Error::Cob { .. })
-        ));
-        // The batch's checkpoint wasn't moved.
-        assert_eq!(f.state.cache_checkpoint(&rid, version).unwrap(), None);
+        let materialized = materialize(f.repo(), &f.state, Kind::Issue, ids[0], &|| false).unwrap();
+        assert_eq!(materialized.row, None);
+        let left_out = materialized.left_out.unwrap();
+        assert_eq!((left_out.whole, left_out.why), (true, Why::Root));
+        assert_eq!(f.rebuild(Checkpoint::default(), BATCH_COBS), 1);
+        assert_eq!(f.staged(), permissive);
+
+        let missing = git::Oid::from(git::raw::Oid::from_bytes(&[7; 20]).unwrap());
+        let err = materialize_within(
+            f.repo(),
+            Kind::Issue,
+            ids[1],
+            &[f.tip(Kind::Issue, &ids[1]), missing],
+            &LIMITS,
+            MAX_ROW,
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Cob { reason, .. } if reason.contains("doesn't load")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2102,9 +2149,69 @@ mod tests {
     }
 
     #[test]
-    // Review of heartwood #18, round 1: a COB's tips must lead to its own
-    // history: another issue's tip, or a patch's, fails it.
-    fn a_tip_of_another_cob_fails_it() {
+    // heartwood's older patches (late 2023) name their revision's commit as a
+    // parent of their root, with no trailer. That commit isn't a change, and
+    // heartwood's own load finds no root in the graph, so it gives no object:
+    // 149 of heartwood's own patches. The rebuild gives no row either, and
+    // reports it. Here, the shape on an issue: its root's commit, the same
+    // tree and signature, with the repository's head as a parent too.
+    fn a_root_naming_a_commit_that_isn_t_a_change_has_no_row_as_in_heartwood() {
+        let mut f = fixture();
+        let rid = f.repo().id;
+        let ours = f.ids(Kind::Issue)[0];
+        let head = f
+            .repo()
+            .backend
+            .refname_to_id(&format!(
+                "refs/namespaces/{}/refs/heads/master",
+                f.alice.signer.public_key()
+            ))
+            .unwrap();
+        let older = {
+            let odb = f.repo().backend.odb().unwrap();
+            let root = odb.read((*ours).into()).unwrap();
+            let text = String::from_utf8(root.data().to_vec()).unwrap();
+            let (tree, rest) = text.split_once('\n').unwrap();
+            let rewritten = format!("{tree}\nparent {head}\n{rest}");
+            odb.write(git::raw::ObjectType::Commit, rewritten.as_bytes())
+                .unwrap()
+        };
+        let id = ObjectId::from(git::Oid::from(older));
+        f.repo()
+            .backend
+            .reference(
+                &format!(
+                    "refs/namespaces/{}/refs/cobs/{}/{id}",
+                    f.alice.signer.public_key(),
+                    issue::TYPENAME.as_str()
+                ),
+                older,
+                true,
+                "test",
+            )
+            .unwrap();
+        f.repo().sign_refs(&f.alice.signer).unwrap();
+        let permissive = written_all(f.repo());
+        assert!(!permissive.contains_key(&(Kind::Issue, id.to_string())));
+        assert!(permissive.contains_key(&(Kind::Issue, ours.to_string())));
+
+        let version = f.version();
+        f.state.begin(&rid, version).unwrap();
+        f.scan();
+        let materialized = materialize(f.repo(), &f.state, Kind::Issue, id, &|| false).unwrap();
+        assert_eq!(materialized.row, None);
+        let left_out = materialized.left_out.unwrap();
+        assert_eq!((left_out.whole, left_out.why), (true, Why::Root));
+        assert_eq!(f.rebuild(Checkpoint::default(), BATCH_COBS), 1);
+        assert_eq!(f.staged(), permissive);
+    }
+
+    #[test]
+    // A COB's tips may lead elsewhere: another issue's tip, or a patch's,
+    // among them. As heartwood's own load does, the rebuild evaluates the
+    // COB from its own root: another history among its tips is never
+    // applied, and with none of its own, it has no row.
+    fn a_tip_of_another_cob_is_never_applied() {
         let f = fixture();
         let [issue, other] = [0, 1].map(|i| f.ids(Kind::Issue)[i]);
         let patch = f.ids(Kind::Patch)[0];
@@ -2118,48 +2225,90 @@ mod tests {
                 MAX_ROW,
                 &|| false,
             )
+            .unwrap()
         };
         let ours = f.tip(Kind::Issue, &issue);
-        assert!(within(&[ours]).unwrap().row.is_some());
-        let err = within(&[ours, f.tip(Kind::Issue, &other)]).unwrap_err();
-        assert!(
-            matches!(&err, Error::Cob { reason, .. } if reason.contains("another root")),
-            "{err}"
-        );
-        let err = within(&[f.tip(Kind::Patch, &patch)]).unwrap_err();
-        assert!(
-            matches!(&err, Error::Cob { reason, .. } if reason.contains("type")),
-            "{err}"
-        );
+        let own = within(&[ours]);
+        assert!(own.row.is_some());
+        assert_eq!(own.left_out, None);
+        assert_eq!(within(&[ours, f.tip(Kind::Issue, &other)]), own);
+        assert_eq!(within(&[ours, f.tip(Kind::Patch, &patch)]), own);
+        let foreign = within(&[f.tip(Kind::Patch, &patch)]);
+        assert_eq!(foreign.row, None);
+        let left_out = foreign.left_out.unwrap();
+        assert_eq!((left_out.whole, left_out.why), (true, Why::Root));
     }
 
     #[test]
-    // Review of heartwood #18, round 1: a change that is measured but doesn't
-    // load, a plain commit on the COB's tip with no manifest, fails its COB,
-    // where heartwood's own load leaves it out.
-    fn a_change_that_doesn_t_load_fails_its_cob() {
+    // A commit that isn't a change, a plain commit on the COB's tip with no
+    // manifest, is left out as heartwood's own load leaves it out, with the
+    // commits it names as parents: heartwood's older changes name a
+    // revision's commit so. It isn't reported, as it isn't of the history.
+    // A change that doesn't parse, a commit with a manifest and no
+    // signature, is left out too, and reported. A commit whose bytes no
+    // longer match its hash fails the COB: it is the store's failure.
+    fn a_commit_that_doesn_t_load_as_a_change_is_left_out_as_heartwood_does() {
         let f = fixture();
         let id = f.ids(Kind::Issue)[0];
         let ours = f.tip(Kind::Issue, &id);
-        let plain = {
+        let commit = |tree: git::raw::Oid, message: &str| {
             let backend = &f.repo().backend;
-            let tree = backend.treebuilder(None).unwrap().write().unwrap();
             let tree = backend.find_tree(tree).unwrap();
             let parent = backend.find_commit(ours.into()).unwrap();
             let author = git::raw::Signature::now("alice", "alice@example.com").unwrap();
             git::Oid::from(
                 backend
-                    .commit(None, &author, &author, "Not a change", &tree, &[&parent])
+                    .commit(None, &author, &author, message, &tree, &[&parent])
                     .unwrap(),
             )
         };
+        let plain = commit(
+            f.repo().backend.treebuilder(None).unwrap().write().unwrap(),
+            "Not a change",
+        );
+        // The tip's own tree, manifest and all, in a commit with no signature.
+        let unsigned = commit(
+            f.repo().backend.find_commit(ours.into()).unwrap().tree_id(),
+            "Unsigned",
+        );
         let within = |tips: &[git::Oid]| {
             materialize_within(f.repo(), Kind::Issue, id, tips, &LIMITS, MAX_ROW, &|| false)
         };
-        assert!(within(&[ours]).unwrap().row.is_some());
-        let err = within(&[ours, plain]).unwrap_err();
+        let own = within(&[ours]).unwrap();
+        assert!(own.row.is_some());
+        assert_eq!(within(&[ours, plain]).unwrap(), own);
+        // Its parents aren't walked from it: alone, it reaches no change.
+        let alone = within(&[plain]).unwrap();
+        assert_eq!(alone.row, None);
+        assert_eq!(alone.left_out.unwrap().why, Why::Root);
+        let malformed = within(&[ours, unsigned]).unwrap();
+        assert_eq!(malformed.row, own.row);
+        let left_out = malformed.left_out.unwrap();
+        assert_eq!(
+            (
+                left_out.whole,
+                left_out.changes,
+                left_out.first,
+                left_out.why
+            ),
+            (false, 1, unsigned, Why::Malformed)
+        );
+
+        corrupt(f.repo(), plain);
+        // A handle of its own: libgit2 caches what a handle has read.
+        let repo = Repository::open(f.repo().path(), f.repo().id).unwrap();
+        let err = materialize_within(
+            &repo,
+            Kind::Issue,
+            id,
+            &[ours, plain],
+            &LIMITS,
+            MAX_ROW,
+            &|| false,
+        )
+        .unwrap_err();
         assert!(
-            matches!(&err, Error::Cob { reason, .. } if reason.contains("doesn't load")),
+            matches!(&err, Error::Cob { reason, .. } if reason.contains("hash mismatch")),
             "{err}"
         );
     }
@@ -2211,34 +2360,22 @@ mod tests {
     #[test]
     // Review of heartwood #18, round 1: each row is staged as it is made, so
     // a batch holds none for long: those before a COB that fails are staged,
-    // and the batch's checkpoint, after them, isn't. The last issue's ref
-    // points at a blob, which doesn't load.
+    // and the batch's checkpoint, after them, isn't. The last issue's root
+    // no longer matches its hash, which the store fails to read.
     fn a_batch_stages_each_row_as_it_is_made() {
         let mut f = fixture();
         let rid = f.repo().id;
         let ids = f.ids(Kind::Issue);
         let last = ids[2];
-        let blob = f.repo().backend.blob(b"not a COB").unwrap();
-        f.repo()
-            .backend
-            .reference(
-                &format!(
-                    "refs/namespaces/{}/refs/cobs/{}/{last}",
-                    f.alice.signer.public_key(),
-                    issue::TYPENAME.as_str()
-                ),
-                blob,
-                true,
-                "test",
-            )
-            .unwrap();
-        f.repo().sign_refs(&f.alice.signer).unwrap();
+        corrupt(f.repo(), *last);
         let version = f.version();
         f.state.begin(&rid, version).unwrap();
         f.scan();
+        // A handle of its own: libgit2 caches what a handle has read.
+        let repo = Repository::open(f.repo().path(), rid).unwrap();
         assert!(
             batch(
-                &f.alice.repo,
+                &repo,
                 &mut f.state,
                 version,
                 &Checkpoint::default(),

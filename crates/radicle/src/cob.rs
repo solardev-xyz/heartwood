@@ -25,8 +25,8 @@ pub use radicle_cob::{
     object::collaboration::error, type_name::TypeNameParse,
 };
 pub use radicle_cob::{
-    Discard, Discarded, EvaluateError, Limits, Strict, StrictError, create, get, get_strict, list,
-    remove, update,
+    Discard, Discarded, EvaluateError, Limits, Skipped, Strict, StrictError, create, get,
+    get_strict, list, remove, update,
 };
 
 /// The exact identifier for a particular COB.
