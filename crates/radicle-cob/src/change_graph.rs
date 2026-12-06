@@ -6,6 +6,7 @@ use std::{cmp::Ordering, collections::BTreeSet};
 use dag::Dag;
 use oid::Oid;
 
+use crate::change::store::Unloaded;
 use crate::{
     CollaborativeObject, Entry, EntryId, History, ObjectId, TypeName, change, object,
     object::collaboration::Evaluate,
@@ -35,25 +36,76 @@ pub struct Limits {
     pub bytes: u64,
 }
 
-/// Why a COB doesn't load strictly: any change that doesn't load, or that a
-/// lenient load would leave out, fails it, rather than leaving a partial
-/// object.
+/// Why a COB doesn't load strictly: a commit its tips reach that the store
+/// fails to read ([`Unloaded::Unreadable`]), or a history past its
+/// [`Limits`], fails it, rather than leaving a partial object. So does a
+/// root that [`crate::get`] fails on too ([`StrictError::Evaluate`]): it
+/// isn't among the changes the tips reach, or its signature doesn't verify,
+/// or it doesn't initialize the object.
 #[derive(Debug, thiserror::Error)]
 pub enum StrictError {
     #[error("change {id} doesn't load: {reason}")]
     Load { id: Oid, reason: String },
     #[error("the COB has more than {limit} {what}")]
     Limit { what: &'static str, limit: u64 },
-    #[error("change {0} isn't of the COB: its history has another root")]
-    Foreign(Oid),
-    #[error("change {id} is of the type {typename}, not the COB's")]
-    Type { id: Oid, typename: TypeName },
-    #[error("change {id} is discarded: {reason}")]
-    Discarded { id: EntryId, reason: String },
     #[error(transparent)]
     Evaluate(#[from] EvaluateError),
     #[error("the COB's load was stopped")]
     Stopped,
+}
+
+/// A commit a strict load left out, as [`crate::get`] leaves it out: one
+/// its tips reach that doesn't load as a change, though the store reads it.
+/// The commits it names as parents aren't walked from it.
+#[derive(Debug)]
+pub struct Skipped {
+    /// The commit.
+    pub id: Oid,
+    /// What it is: [`Unloaded::NotAChange`] or [`Unloaded::Malformed`].
+    pub unloaded: Unloaded,
+    /// Why it doesn't load.
+    pub reason: String,
+}
+
+/// A change a strict evaluation left out of its object, with every change
+/// after it on its branch, as [`crate::get`] leaves it out: its signature
+/// doesn't verify, or its actions don't apply.
+#[derive(Debug)]
+pub struct Discarded {
+    /// The change.
+    pub id: EntryId,
+    /// Why it was left out.
+    pub why: Discard,
+}
+
+/// Why a change was left out.
+#[derive(Debug)]
+pub enum Discard {
+    /// Its signature doesn't verify.
+    Signature,
+    /// Its actions don't apply: the object's own error, whole, so that the
+    /// caller can tell a history that is invalid from a store that failed
+    /// to read.
+    Apply(Box<dyn std::error::Error + Send + Sync + 'static>),
+}
+
+impl std::fmt::Display for Discard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signature => f.write_str("its signature doesn't verify"),
+            Self::Apply(e) => write!(f, "its actions don't apply: {e}"),
+        }
+    }
+}
+
+/// A COB a strict load evaluated: the object; the changes left out of it,
+/// in the order they were met, each with the changes after it on its
+/// branch; and the commits its tips reach that didn't load as changes.
+#[derive(Debug)]
+pub struct Strict<T> {
+    pub object: CollaborativeObject<T>,
+    pub discarded: Vec<Discarded>,
+    pub skipped: Vec<Skipped>,
 }
 
 /// The graph of changes for a particular collaborative object
@@ -132,17 +184,19 @@ impl ChangeGraph {
     }
 
     /// Loads the change graph of `oid` strictly, from `tips` alone, within
-    /// `limits`: every change must load, be of `typename`, and descend from
-    /// the object's root. `None` if there are no tips. `stop` is asked
-    /// before each change; once it says so, the load fails.
+    /// `limits`, as [`ChangeGraph::load`] loads it: a commit that doesn't load
+    /// as a change is left out, and its parents aren't walked from it. But
+    /// one the store fails to read ([`change::Storage::unloaded`]) fails the
+    /// load, and the others are returned ([`Skipped`]). The graph may be
+    /// empty. `stop` is asked before each commit; once it says so, the load
+    /// fails.
     pub(crate) fn load_strict<S>(
         storage: &S,
         tips: &[Oid],
-        typename: &TypeName,
         oid: &ObjectId,
         limits: &Limits,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<ChangeGraph>, StrictError>
+    ) -> Result<(ChangeGraph, Vec<Skipped>), StrictError>
     where
         S: change::Storage<
                 ObjectId = Oid,
@@ -151,32 +205,59 @@ impl ChangeGraph {
                 Signature = crypto::Signature,
             >,
     {
-        let failed = |id: Oid, e: &dyn std::fmt::Display| StrictError::Load {
-            id,
-            reason: e.to_string(),
-        };
         let mut graph: Dag<Oid, Entry> = Dag::new();
+        let mut skipped: Vec<Skipped> = Vec::new();
+        let mut unloaded = BTreeSet::new();
         let mut child_ids = tips.to_vec();
         let mut edges_to_add = Vec::new();
         let (mut bytes, mut operations) = (0u64, 0usize);
+        // A commit that doesn't load: the store's failure, or left out. One
+        // with no manifest isn't a change, whatever else fails first in it
+        // (a commit of code may have no signature), and one with a manifest
+        // is a change that doesn't parse, whether its manifest does or not.
+        let skip = |id: Oid, e: &S::LoadError, skipped: &mut Vec<Skipped>| {
+            let reason = e.to_string();
+            let unloaded = match S::unloaded(e) {
+                Unloaded::Malformed => match storage.manifest_of(&id) {
+                    Ok(_) => Unloaded::Malformed,
+                    Err(e) => S::unloaded(&e),
+                },
+                unloaded => unloaded,
+            };
+            if unloaded == Unloaded::Unreadable {
+                return Err(StrictError::Load { id, reason });
+            }
+            skipped.push(Skipped {
+                id,
+                unloaded,
+                reason,
+            });
+            Ok(())
+        };
 
         while let Some(child_id) = child_ids.pop() {
-            if graph.contains(&child_id) {
+            if graph.contains(&child_id) || unloaded.contains(&child_id) {
                 continue;
             }
             if stop() {
                 return Err(StrictError::Stopped);
             }
-            if graph.len() >= limits.changes {
+            // Every commit walked counts, a change or not.
+            if graph.len() + unloaded.len() >= limits.changes {
                 return Err(StrictError::Limit {
                     what: "changes",
                     limit: limits.changes as u64,
                 });
             }
             let left = limits.bytes - bytes;
-            let measured = storage
-                .size_of(&child_id, left)
-                .map_err(|e| failed(child_id, &e))?;
+            let measured = match storage.size_of(&child_id, left) {
+                Ok(measured) => measured,
+                Err(e) => {
+                    skip(child_id, &e, &mut skipped)?;
+                    unloaded.insert(child_id);
+                    continue;
+                }
+            };
             let too_large = || StrictError::Limit {
                 what: "bytes",
                 limit: limits.bytes,
@@ -184,7 +265,16 @@ impl ChangeGraph {
             if measured.is_some_and(|size| size > left) {
                 return Err(too_large());
             }
-            let change = storage.load(child_id).map_err(|e| failed(child_id, &e))?;
+            let change = match storage.load(child_id) {
+                Ok(change) => change,
+                Err(e) => {
+                    skip(child_id, &e, &mut skipped)?;
+                    unloaded.insert(child_id);
+                    // What was measured was read.
+                    bytes = bytes.saturating_add(measured.unwrap_or(0));
+                    continue;
+                }
+            };
             // A store that can't measure beforehand is charged its contents.
             let size = measured.unwrap_or_else(|| {
                 change
@@ -204,44 +294,45 @@ impl ChangeGraph {
                     limit: limits.operations as u64,
                 });
             }
-            if change.manifest.type_name != *typename {
-                return Err(StrictError::Type {
-                    id: child_id,
-                    typename: change.manifest.type_name.clone(),
-                });
-            }
             for parent_id in &change.parents {
                 edges_to_add.push((child_id, *parent_id));
                 child_ids.push(*parent_id);
             }
             graph.node(child_id, change);
         }
+        // As [`ChangeGraph::load`] adds them: an edge to a commit that isn't
+        // in the graph is kept on the side that is.
         for (child_id, parent_id) in edges_to_add {
             graph.dependency(child_id, parent_id);
         }
-        if graph.is_empty() {
-            return Ok(None);
-        }
-        // The object's own change is its history's only root.
-        if let Some((root, _)) = graph.roots().find(|(root, _)| **root != **oid) {
-            return Err(StrictError::Foreign(*root));
-        }
-        Ok(Some(ChangeGraph {
-            object_id: *oid,
-            graph,
-        }))
+        Ok((
+            ChangeGraph {
+                object_id: *oid,
+                graph,
+            },
+            skipped,
+        ))
     }
 
-    /// Evaluates the graph strictly: a change whose signature is invalid, or
-    /// whose actions don't apply, fails the evaluation, where
-    /// [`ChangeGraph::evaluate`] would leave its branch out. `stop` is asked
-    /// before each change.
+    /// Evaluates the graph strictly, within the changes [`Self::load_strict`]
+    /// loaded: as [`ChangeGraph::evaluate`] does, a change whose signature is
+    /// invalid, or whose actions don't apply, is left out with its branch,
+    /// but each is reported, with the object's own error. `stop` is asked
+    /// before each change: once it says so, the evaluation fails.
     pub(crate) fn evaluate_strict<S, T: Evaluate<S>>(
         mut self,
         store: &S,
+        skipped: Vec<Skipped>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<CollaborativeObject<T>, StrictError> {
+    ) -> Result<Strict<T>, StrictError> {
         let root = *self.object_id;
+        // A graph with no root, as [`ChangeGraph::load`] finds none, gives no
+        // object: an edge to a commit that isn't in it keeps the change that
+        // names it from being one. heartwood's older patches name their
+        // revision's commit so, from their root, with no trailer.
+        if self.graph.roots().next().is_none() {
+            return Err(EvaluateError::MissingRoot(root).into());
+        }
         let root = self
             .graph
             .get(&root)
@@ -255,29 +346,27 @@ impl ChangeGraph {
         let manifest = root.manifest.clone();
         let root = root.id;
 
-        let mut failure = None;
+        let mut stopped = false;
+        let mut discarded = Vec::new();
         self.graph.prune_by(
             &children,
             |_, entry, siblings| {
-                // Once one change has failed, nothing more is applied.
-                if failure.is_some() {
-                    return ControlFlow::Break(());
-                }
-                if stop() {
-                    failure = Some(StrictError::Stopped);
+                // Once stopped, nothing more is applied.
+                if stopped || stop() {
+                    stopped = true;
                     return ControlFlow::Break(());
                 }
                 if !entry.valid_signatures() {
-                    failure = Some(StrictError::Discarded {
+                    discarded.push(Discarded {
                         id: entry.id,
-                        reason: "its signature is invalid".to_owned(),
+                        why: Discard::Signature,
                     });
                     return ControlFlow::Break(());
                 }
                 if let Err(err) = object.apply(entry, siblings.map(|(k, n)| (k, &n.value)), store) {
-                    failure = Some(StrictError::Discarded {
+                    discarded.push(Discarded {
                         id: entry.id,
-                        reason: err.to_string(),
+                        why: Discard::Apply(Box::new(err)),
                     });
                     return ControlFlow::Break(());
                 }
@@ -285,14 +374,18 @@ impl ChangeGraph {
             },
             Self::chronological,
         );
-        if let Some(failure) = failure {
-            return Err(failure);
+        if stopped {
+            return Err(StrictError::Stopped);
         }
-        Ok(CollaborativeObject {
-            manifest,
-            object,
-            history: History::new(root, self.graph),
-            id: self.object_id,
+        Ok(Strict {
+            object: CollaborativeObject {
+                manifest,
+                object,
+                history: History::new(root, self.graph),
+                id: self.object_id,
+            },
+            discarded,
+            skipped,
         })
     }
 

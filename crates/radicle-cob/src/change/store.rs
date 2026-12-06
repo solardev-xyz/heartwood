@@ -59,6 +59,30 @@ pub trait Storage {
         let _ = (id, limit);
         Ok(None)
     }
+
+    /// What a commit that [`Storage::load`] or [`Storage::size_of`] failed on
+    /// is, by `error`: the store failing to read what it holds, or a commit
+    /// that isn't a change, or a change that doesn't parse. A strict load
+    /// fails on the first; [`crate::get`] leaves out either. By default,
+    /// every error is the store's.
+    fn unloaded(error: &Self::LoadError) -> Unloaded {
+        let _ = error;
+        Unloaded::Unreadable
+    }
+}
+
+/// What a commit that doesn't load as a change is ([`Storage::unloaded`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unloaded {
+    /// The store failed to read it: I/O, an object that is missing or whose
+    /// bytes don't match its hash, memory.
+    Unreadable,
+    /// It isn't a change: no manifest, or not a commit. A revision's commit,
+    /// which an older change names as a parent with no trailer, is one.
+    NotAChange,
+    /// A change that doesn't parse: its manifest, signature, trailers or
+    /// contents are malformed.
+    Malformed,
 }
 
 /// Change template, used to create a new change.
