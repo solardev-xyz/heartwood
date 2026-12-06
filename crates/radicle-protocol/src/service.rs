@@ -2089,7 +2089,11 @@ where
                     ann.version,
                     ann.features,
                     &ann.alias,
-                    ann.work(),
+                    // The announcement's work isn't computed: in release it is an scrypt
+                    // hash (N = 2^15, r = 8, 32 MiB) of about 70 ms, on the service's
+                    // thread, for every new seed's announcement, and nothing reads it
+                    // back. Nodes solve their announcement to target 0.
+                    0,
                     &ann.agent,
                     timestamp,
                     addresses

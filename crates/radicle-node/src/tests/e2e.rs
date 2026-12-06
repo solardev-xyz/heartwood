@@ -4963,3 +4963,154 @@ fn inventory_none_serves_a_fetch_by_rid() {
     let issues = issue::Issues::open(&repo, WriteAs::new(&bob.signer)).unwrap();
     assert!(issues.get(&issue_id).unwrap().is_some());
 }
+
+/// A gate that takes `delay` over each address of the seeds announced in
+/// TEST-NET-3 (203.0.113.0/24), as each new seed's announcement took in
+/// release builds before freedom-core #612, but for the first, where it waits
+/// for the test. Every other address passes at once. It counts the calls made
+/// after `asked` is set.
+#[derive(Debug)]
+struct SlowSeeds {
+    delay: time::Duration,
+    first: std::sync::Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
+    asked: std::sync::atomic::AtomicBool,
+    after: std::sync::atomic::AtomicUsize,
+}
+
+impl radicle::node::dial::Gate for SlowSeeds {
+    fn allows(&self, _: &radicle::node::Address, addr: &std::net::SocketAddr) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let std::net::IpAddr::V4(ip) = addr.ip() else {
+            return true;
+        };
+        if ip.octets()[..3] != [203, 0, 113] {
+            return true;
+        }
+        if self.asked.load(Ordering::SeqCst) {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+        let first = self
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match first {
+            Some((paused, resume)) => {
+                paused.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+            None => thread::sleep(self.delay),
+        }
+        true
+    }
+
+    fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        Ok(vec![])
+    }
+}
+
+#[test]
+// freedom-core #612: a host's stop doesn't wait for the gossip burst the node
+// is handling. Bob holds the announcements of 100 seeds, and Alice, fresh,
+// receives them as she subscribes; each takes her 50 ms. The stop is asked
+// through her reactor's controller, as a host asks it, while she handles the
+// first: she handles none after it, and her runtime ends at once, not after
+// the 5 s the other 99 take.
+fn test_a_stop_preempts_a_gossip_burst() {
+    use protocol::service::gossip::Store as _;
+    use protocol::service::message::{Message, NodeAnnouncement};
+    use std::sync::atomic::Ordering;
+
+    const SEEDS: usize = 100;
+    const DELAY: time::Duration = time::Duration::from_millis(50);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut bob = Node::init(tmp.path(), config::relay("bob"), 37);
+    let timestamp = radicle::node::Timestamp::from(
+        localtime::LocalTime::now() - localtime::LocalDuration::from_secs(1),
+    );
+    for i in 0..SEEDS {
+        let signer = SigningKey::mock(1000 + i);
+        let addresses: Vec<radicle::node::Address> =
+            vec![std::net::SocketAddr::from(([203, 0, 113, i as u8 + 1], 8776)).into()];
+        let ann = NodeAnnouncement {
+            version: radicle::node::PROTOCOL_VERSION,
+            features: radicle::node::Features::SEED,
+            timestamp,
+            alias: Alias::new(format!("seed{i}")),
+            addresses: addresses.try_into().unwrap(),
+            nonce: 0,
+            agent: radicle::node::UserAgent::default(),
+        }
+        .solve(0)
+        .unwrap();
+        let Message::Announcement(ann) = Message::node(ann, &signer) else {
+            unreachable!("a node announcement");
+        };
+        assert!(
+            bob.db
+                .gossip_mut()
+                .announced(&ann.node, &ann)
+                .unwrap()
+                .is_some()
+        );
+    }
+    let bob = bob.spawn();
+
+    let (paused, at_pause) = crossbeam_channel::bounded(1);
+    let (go_on, resume) = crossbeam_channel::bounded(1);
+    let gate = std::sync::Arc::new(SlowSeeds {
+        delay: DELAY,
+        first: std::sync::Mutex::new(Some((paused, resume))),
+        asked: Default::default(),
+        after: Default::default(),
+    });
+    let mut cfg = config::relay("alice");
+    cfg.peers = radicle::node::config::PeerConfig::Static;
+    let alice = Node::init(tmp.path(), cfg, 13);
+    let (_, signals) = std::sync::mpsc::sync_channel(1);
+    let runtime = crate::runtime::Runtime::init(
+        alice.home.clone(),
+        alice.config,
+        None,
+        vec![([127, 0, 0, 1], 0).into()],
+        signals,
+        alice.secret_key,
+        gate.clone(),
+        radicle::node::gate::RepoGate::new(),
+    )
+    .unwrap();
+    let stop = runtime.controller();
+    let mut handle = runtime.handle.clone();
+    let running = thread::spawn(move || runtime.run());
+    handle
+        .connect(bob.id, bob.addr.into(), ConnectOptions::default())
+        .unwrap();
+
+    at_pause
+        .recv_timeout(time::Duration::from_secs(60))
+        .expect("Alice handles Bob's seeds");
+    gate.asked.store(true, Ordering::SeqCst);
+    assert!(stop.shutdown().is_ok());
+    let resumed = time::Instant::now();
+    go_on.send(()).unwrap();
+    running.join().unwrap().unwrap();
+    let ended = resumed.elapsed();
+
+    assert_eq!(
+        gate.after.load(Ordering::SeqCst),
+        0,
+        "Alice handled seeds after the stop"
+    );
+    let rest = DELAY * (SEEDS - 1) as u32;
+    assert!(
+        ended < rest / 2,
+        "Alice's runtime ended {ended:?} after the stop; the seeds after it take {rest:?}"
+    );
+}

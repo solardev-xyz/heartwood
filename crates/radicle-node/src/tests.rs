@@ -2353,6 +2353,48 @@ fn announced_addresses_the_gate_refuses_stay_out_of_the_address_book() {
     );
 }
 
+// freedom-core #612: a received node announcement's work isn't computed. In
+// release it is an scrypt hash of about 70 ms on the service's thread, for
+// every new seed's announcement, and nothing reads it back: the address book
+// stores 0, whatever the announcement was solved to.
+#[test]
+fn a_received_node_announcement_s_work_is_not_computed() {
+    let mut amy = Peer::amy();
+    let bob = Peer::bob();
+    let cid = Peer::cid();
+    amy.connect_to(&bob);
+
+    let addresses: Vec<node::Address> =
+        vec![std::net::SocketAddr::from(([8, 8, 8, 8], 8776)).into()];
+    let solved = NodeAnnouncement {
+        version: node::PROTOCOL_VERSION,
+        features: node::Features::SEED,
+        timestamp: Timestamp::from(*amy.clock()),
+        alias: node::Alias::new("cid"),
+        addresses: addresses.try_into().unwrap(),
+        nonce: 0,
+        agent: node::UserAgent::default(),
+    }
+    .solve(8)
+    .unwrap();
+    assert!(solved.work() >= 8);
+    let ann = match Message::node(solved, cid.secret_key()) {
+        Message::Announcement(ann) => ann,
+        other => panic!("not an announcement: {other:?}"),
+    };
+    amy.handle_announcement(bob.nid(), &bob.address(), &ann)
+        .unwrap();
+
+    let node = amy
+        .database()
+        .addresses()
+        .get(cid.nid())
+        .unwrap()
+        .expect("cid is in the address book");
+    assert_eq!(node.pow, 0);
+    assert_eq!(node.alias.as_ref(), "cid");
+}
+
 /// Drops `peer`'s policy tables behind the service's back, as a damaged
 /// policy database would lose them. The service's next statement finds out
 /// and reloads the schema (the store reads that as no policy); every one

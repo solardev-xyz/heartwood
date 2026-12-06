@@ -389,6 +389,9 @@ pub(crate) struct Wire<D, S> {
     next_resolution: u64,
     /// The error the service stopped the node with, once it has.
     stopped: Stopped,
+    /// Set once a shutdown has been asked of the reactor: the frames of a peer's
+    /// inbox after it aren't handled.
+    shutdown: reactor::ShutdownFlag,
     /// Each peer's transport write buffer, as the wire sees it.
     outboxes: HashMap<Token, Outbox>,
     /// The streams whose data waits for their peer's write buffer to drain.
@@ -454,6 +457,7 @@ where
         gate: Arc<dyn Gate>,
         resolvers: resolver::Resolvers,
         stopped: Stopped,
+        shutdown: reactor::ShutdownFlag,
     ) -> Self {
         assert!(service.started().is_some(), "Service must be initialized");
 
@@ -473,6 +477,7 @@ where
             resolving: HashMap::new(),
             next_resolution: 0,
             stopped,
+            shutdown,
             outboxes: HashMap::new(),
             waiting: HashSet::new(),
             isolation: Isolation::new(),
@@ -808,6 +813,9 @@ where
     /// a frame held for its worker first. A stream's frame whose worker's
     /// channel is full is held, and the peer's transport stops reading until
     /// it is delivered. Nothing here waits on a worker.
+    ///
+    /// Once a shutdown has been asked of the reactor, the frames left stay in
+    /// the inbox: the reactor ends without them.
     fn take_frames(&mut self, token: Token) {
         // The streams open with every peer.
         let mut open = self
@@ -850,6 +858,9 @@ where
         }
 
         loop {
+            if self.shutdown.is_set() {
+                break;
+            }
             match inbox.deserialize_next() {
                 Ok(Some(Frame {
                     data: FrameData::Control(frame::Control::Open { stream }),
@@ -1130,6 +1141,12 @@ where
         }
 
         self.service.tick(LocalTime::now(), &self.metrics);
+    }
+
+    fn has_committed_actions(&self) -> bool {
+        // Each queued action comes of an outbox item already taken, or of an event, frame or
+        // command already handled.
+        !self.actions.is_empty()
     }
 
     fn stopped(&mut self) -> bool {
@@ -1457,7 +1474,15 @@ where
     type Item = Action;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(ev) = self.service.next() {
+        // Once a shutdown has been asked of the reactor, nothing more is taken from the
+        // service's outbox: no write, dial or fetch starts after it, and the reactor ends
+        // without them. An item taken before it is applied whole: every action it queued is
+        // still handed back (see `has_committed_actions`), so that a fetch's task never
+        // reaches the workers without its stream's `Open`.
+        while !self.shutdown.is_set() {
+            let Some(ev) = self.service.next() else {
+                break;
+            };
             match ev {
                 Io::Write(node_id, msgs) => {
                     let (fd, link) = match self.peers.lookup(&node_id) {
@@ -1579,6 +1604,20 @@ where
                             target: "wire",
                             "Worker pool failed to accept outgoing fetch request: {e}"
                         );
+                        // No worker owns the stream: it is closed, the peer never hears of
+                        // it, and the fetch fails, so that the service clears it and answers
+                        // its callers.
+                        if let Some(s) = streams.unregister(&stream) {
+                            s.channels.close();
+                        }
+                        self.service.fetched(
+                            rid,
+                            remote,
+                            Err(protocol::worker::FetchError::Io(io::Error::other(format!(
+                                "the worker pool didn't take the fetch: {e}"
+                            )))),
+                        );
+                        continue;
                     }
                     let metrics = self.metrics.peer(remote);
                     metrics.streams_opened += 1;
@@ -2337,6 +2376,7 @@ mod test {
             Arc::new(radicle::node::dial::Open),
             resolver::Resolvers::closed(),
             Stopped::default(),
+            reactor::ShutdownFlag::default(),
         );
 
         (wire, rid, bob_id, bob_addr)
@@ -2478,6 +2518,7 @@ mod test {
             Arc::new(radicle::node::dial::Open),
             resolver::Resolvers::closed(),
             Stopped::default(),
+            reactor::ShutdownFlag::default(),
         );
         for (token, peer) in [(Token(1), &bob), (Token(2), &eve)] {
             let addr = NetAddr {
@@ -2661,5 +2702,414 @@ mod test {
         wire.tick();
         assert_eq!(sent(&wire), 1);
         assert!(!wire.waiting.contains(&(bob, stream)));
+    }
+
+    /// A gate that asks the reactor's shutdown when it is asked about `at`,
+    /// and answers `allows` for every address.
+    struct ShutdownAt {
+        at: net::IpAddr,
+        controller: reactor::Controller,
+        allows: bool,
+    }
+
+    impl std::fmt::Debug for ShutdownAt {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ShutdownAt").field("at", &self.at).finish()
+        }
+    }
+
+    impl Gate for ShutdownAt {
+        fn allows(&self, _target: &Address, addr: &net::SocketAddr) -> bool {
+            if addr.ip() == self.at {
+                self.controller.clone().shutdown().ok();
+            }
+            self.allows
+        }
+
+        fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<net::SocketAddr>> {
+            Ok(vec![])
+        }
+    }
+
+    // freedom-core #612: a shutdown asked while the wire handles a peer's
+    // frames leaves the frames after it in the inbox, for the reactor to end
+    // without them. Bob sends Cid's and Dan's node announcements at once; the
+    // shutdown is asked while Cid's is handled, as the service checks its
+    // address. Cid enters the address book, and Dan's frame isn't handled.
+    #[test]
+    fn frames_after_a_shutdown_are_not_handled() {
+        use crate::test::peer::Peer as TestPeer;
+        use protocol::service::message::NodeAnnouncement;
+        use radicle::node::address::Store as _;
+        use reactor::ReactionHandler as _;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
+        let (sender, _control) = chan::unbounded();
+        let controller = reactor::Controller::new(sender, waker);
+        let cids = net::IpAddr::from([8, 8, 8, 8]);
+        let gate = Arc::new(ShutdownAt {
+            at: cids,
+            controller: controller.clone(),
+            allows: true,
+        });
+        let mut alice = TestPeer::new_with("alice", 7, MockStorage::empty(), |config| {
+            config.gate = gate;
+        });
+        let (bob, cid, dan) = (TestPeer::bob(), TestPeer::cid(), TestPeer::dan());
+        alice.connect_to(&bob);
+
+        let timestamp = node::Timestamp::from(*alice.clock());
+        let announcement = |signer: &crypto::SigningKey, ip: [u8; 4]| {
+            let addresses: Vec<Address> = vec![net::SocketAddr::from((ip, 8776)).into()];
+            let ann = NodeAnnouncement {
+                version: node::PROTOCOL_VERSION,
+                features: node::Features::SEED,
+                timestamp,
+                alias: node::Alias::new("seed"),
+                addresses: addresses.try_into().unwrap(),
+                nonce: 0,
+                agent: node::UserAgent::default(),
+            }
+            .solve(0)
+            .unwrap();
+            Frame::gossip(Link::Inbound, Message::node(ann, signer)).encode_to_vec()
+        };
+        let mut data = announcement(cid.secret_key(), [8, 8, 8, 8]);
+        data.extend(announcement(dan.secret_key(), [9, 9, 9, 9]));
+
+        let (worker, _tasks) = chan::unbounded::<Task>();
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(radicle::node::dial::Open),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            controller.shutdown_flag(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+        wire.transport_reacted(Token(1), SessionEvent::Data(data), Instant::now());
+
+        assert!(controller.shutdown_flag().is_set());
+        let addresses = wire.service.database().addresses();
+        assert!(
+            addresses.get(cid.nid()).unwrap().is_some(),
+            "Cid's frame wasn't handled"
+        );
+        assert!(
+            addresses.get(dan.nid()).unwrap().is_none(),
+            "Dan's frame was handled"
+        );
+        assert!(matches!(
+            wire.peers.get_mut(&Token(1)),
+            Some(Peer::Connected { inbox, .. }) if !inbox.is_empty()
+        ));
+    }
+
+    /// What Alice's outbox holds, for the outbox tests.
+    #[derive(Clone, Copy)]
+    enum Queued {
+        /// A write to Bob: her inventory.
+        Write,
+        /// A dial of Cid, at 8.8.8.8.
+        Dial,
+        /// A fetch from Bob.
+        Fetch,
+    }
+
+    /// Alice, connected to Bob, with `queued` in her outbox in that order, in
+    /// a wire whose gate asks the reactor's shutdown as it checks Cid's
+    /// address, and refuses it, so that no socket is opened. Returns the
+    /// wire, its controller, the workers' queue, and the fetch's repository.
+    #[allow(clippy::type_complexity)]
+    fn outbox_with(
+        queued: &[Queued],
+    ) -> (
+        Wire<radicle::node::Database, MockStorage>,
+        reactor::Controller,
+        chan::Receiver<Task>,
+        RepoId,
+    ) {
+        use crate::test::peer::Peer as TestPeer;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
+        let (sender, _control) = chan::unbounded();
+        let controller = reactor::Controller::new(sender, waker);
+        let cids = net::IpAddr::from([8, 8, 8, 8]);
+
+        let storage = arbitrary::nonempty_storage(1);
+        let rid = *storage.repos.keys().next().unwrap();
+        let mut alice = TestPeer::with_storage("alice", 7, storage);
+        let (bob, cid) = (TestPeer::bob(), TestPeer::cid());
+        alice.connect_to(&bob);
+        for item in queued {
+            match item {
+                Queued::Write => alice.command(protocol::service::Command::AnnounceInventory),
+                Queued::Dial => alice.command(protocol::service::Command::Connect(
+                    *cid.nid(),
+                    net::SocketAddr::new(cids, node::DEFAULT_PORT).into(),
+                    radicle::node::ConnectOptions::default(),
+                )),
+                Queued::Fetch => {
+                    let (fetch, _fetched) = protocol::service::Command::fetch(
+                        rid,
+                        *bob.nid(),
+                        radicle::node::DEFAULT_TIMEOUT,
+                        None,
+                    );
+                    alice.command(fetch);
+                }
+            }
+        }
+        let positions = queued
+            .iter()
+            .map(|item| {
+                Service::outbox(&mut alice)
+                    .queue()
+                    .iter()
+                    .position(|io| match item {
+                        Queued::Write => matches!(io, Io::Write(nid, _) if nid == bob.nid()),
+                        Queued::Dial => matches!(io, Io::Connect(nid, _) if nid == cid.nid()),
+                        Queued::Fetch => matches!(io, Io::Fetch { rid: r, .. } if *r == rid),
+                    })
+                    .expect("queued")
+            })
+            .collect::<Vec<_>>();
+        assert!(positions.is_sorted(), "{positions:?}");
+
+        let (worker, tasks) = chan::unbounded::<Task>();
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(ShutdownAt {
+                at: cids,
+                controller: controller.clone(),
+                allows: false,
+            }),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            controller.shutdown_flag(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+
+        (wire, controller, tasks, rid)
+    }
+
+    /// Takes `wire`'s actions as the reactor's `handle_actions` does: once
+    /// the shutdown has been asked, only while the wire has committed actions.
+    fn drain(wire: &mut Wire<radicle::node::Database, MockStorage>) -> Vec<Action> {
+        use reactor::ReactionHandler as _;
+
+        let mut actions = Vec::new();
+        while !(wire.shutdown.is_set() && !wire.has_committed_actions()) {
+            let Some(action) = wire.next() else {
+                break;
+            };
+            actions.push(action);
+        }
+        actions
+    }
+
+    /// What `wire` still holds of `rid`'s fetch, and of writes, in its
+    /// service's outbox.
+    fn left_in_outbox(
+        wire: &mut Wire<radicle::node::Database, MockStorage>,
+        rid: RepoId,
+    ) -> (bool, bool) {
+        let queue = Service::outbox(&mut wire.service).queue();
+        (
+            queue
+                .iter()
+                .any(|io| matches!(io, Io::Fetch { rid: r, .. } if *r == rid)),
+            queue.iter().any(|io| matches!(io, Io::Write(..))),
+        )
+    }
+
+    // Review of heartwood #36, rounds 1 and 2: a shutdown asked while the
+    // wire takes the service's outbox stops the drain, and what was taken
+    // before it is applied whole. Alice's outbox holds a write to Bob, a dial
+    // of Cid, then a fetch from Bob; the shutdown is asked as the dial's
+    // address is checked at the gate. The write's action is handed back. The
+    // fetch isn't taken: no stream is opened and no task reaches the workers.
+    #[test]
+    fn a_shutdown_stops_the_outbox_drain() {
+        let (mut wire, controller, tasks, rid) =
+            outbox_with(&[Queued::Write, Queued::Dial, Queued::Fetch]);
+
+        let actions = drain(&mut wire);
+
+        assert!(
+            controller.shutdown_flag().is_set(),
+            "Cid's dial wasn't taken"
+        );
+        assert!(tasks.try_recv().is_err(), "the fetch reached the workers");
+        assert!(streams_of(&mut wire, Token(1)).streams.is_empty());
+        assert!(
+            matches!(actions.as_slice(), [reactor::Action::Send(Token(1), _)]),
+            "not the write's action alone: {}",
+            actions
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert_eq!(left_in_outbox(&mut wire, rid), (true, false));
+    }
+
+    // Review of heartwood #36, round 2: a shutdown asked after a fetch was
+    // handed to the workers, but before its stream's `Open` was handed back,
+    // still hands the `Open` back, as every action of what was taken before
+    // it. Alice's outbox holds a write to Bob, a fetch from Bob, then a dial
+    // of Cid; the shutdown is asked as the dial's address is checked. The
+    // fetch's task is with the workers, its stream is open, and the write's
+    // action and the fetch's `Open` are handed back, in that order.
+    #[test]
+    fn a_fetch_taken_before_a_shutdown_hands_back_its_open() {
+        let (mut wire, controller, tasks, rid) =
+            outbox_with(&[Queued::Write, Queued::Fetch, Queued::Dial]);
+
+        let actions = drain(&mut wire);
+
+        assert!(
+            controller.shutdown_flag().is_set(),
+            "Cid's dial wasn't taken"
+        );
+        assert!(
+            tasks.try_recv().is_ok(),
+            "the fetch didn't reach the workers"
+        );
+        let streams = streams_of(&mut wire, Token(1))
+            .streams
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let [stream] = streams.as_slice() else {
+            panic!("streams open: {streams:?}");
+        };
+        let open = Frame::<service::Message>::control(
+            Link::Outbound,
+            frame::Control::Open { stream: *stream },
+        )
+        .encode_to_vec();
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [reactor::Action::Send(Token(1), _), reactor::Action::Send(Token(1), data)]
+                if *data == open
+            ),
+            "not the write's action, then the fetch's `Open`: {}",
+            actions
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert_eq!(left_in_outbox(&mut wire, rid), (false, false));
+    }
+
+    /// Alice, connected to Bob on token 1, with a fetch from Bob in her
+    /// outbox, in a wire whose workers' queue is `worker`. Returns the wire,
+    /// the fetch's repository, and its reply.
+    #[allow(clippy::type_complexity)]
+    fn fetch_with(
+        worker: chan::Sender<Task>,
+    ) -> (
+        Wire<radicle::node::Database, MockStorage>,
+        RepoId,
+        std::sync::mpsc::Receiver<protocol::service::command::Result<radicle::node::FetchResult>>,
+    ) {
+        use crate::test::peer::Peer as TestPeer;
+
+        let storage = arbitrary::nonempty_storage(1);
+        let rid = *storage.repos.keys().next().unwrap();
+        let mut alice = TestPeer::with_storage("alice", 7, storage);
+        let bob = TestPeer::bob();
+        alice.connect_to(&bob);
+        let (fetch, fetched) = protocol::service::Command::fetch(
+            rid,
+            *bob.nid(),
+            radicle::node::DEFAULT_TIMEOUT,
+            None,
+        );
+        alice.command(fetch);
+        assert!(alice.fetcher().active_fetches().contains_key(&rid));
+
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(radicle::node::dial::Open),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            reactor::ShutdownFlag::default(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+
+        (wire, rid, fetched)
+    }
+
+    // Review of heartwood #36, round 3 (from before this PR, and upstream's
+    // too): a fetch the worker pool doesn't take, its queue full or its
+    // workers gone, has no stream left open and sends no `Open`; it fails, so
+    // that the service clears it and its caller hears so.
+    #[test]
+    fn a_fetch_the_workers_refuse_fails_without_an_open() {
+        // A queue of none, with no worker waiting: full.
+        let (full, _workers) = chan::bounded::<Task>(0);
+        // A queue whose workers are gone.
+        let (gone, workers) = chan::bounded::<Task>(1);
+        drop(workers);
+
+        for (case, worker) in [("full", full), ("disconnected", gone)] {
+            let (mut wire, rid, fetched) = fetch_with(worker);
+
+            let actions = std::iter::from_fn(|| wire.next()).collect::<Vec<_>>();
+
+            assert!(
+                actions.is_empty(),
+                "{case}: actions handed back: {}",
+                actions
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            assert!(
+                streams_of(&mut wire, Token(1)).streams.is_empty(),
+                "{case}: a stream is left open"
+            );
+            assert!(
+                matches!(
+                    fetched.try_recv(),
+                    Ok(Ok(radicle::node::FetchResult::Failed { .. }))
+                ),
+                "{case}: the fetch's caller wasn't told it failed"
+            );
+            assert!(
+                !wire.service.fetcher().active_fetches().contains_key(&rid),
+                "{case}: the fetch is still active"
+            );
+        }
     }
 }
