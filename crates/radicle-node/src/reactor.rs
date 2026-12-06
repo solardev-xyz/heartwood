@@ -539,8 +539,14 @@ impl<H: ReactionHandler> Runtime<H> {
         Some(awoken)
     }
 
+    /// Applies the handler's actions, one at a time, until it has none left or the reactor
+    /// must end ([`Runtime::ending`]): an action is applied whole or not at all, and none is
+    /// taken from the handler after a shutdown has been asked.
     fn handle_actions(&mut self, instant: Instant) {
-        while let Some(action) = self.service.next() {
+        while !self.ending() {
+            let Some(action) = self.service.next() else {
+                break;
+            };
             log::trace!(target: "reactor", "Handling action {action} from the service");
 
             // Deadlock may happen here if the service will generate events over and over
@@ -767,12 +773,15 @@ mod test {
         Reaction(usize),
         /// At its n-th command, from 1.
         Command(usize),
+        /// At its n-th listener registered, from 1.
+        Registered(usize),
     }
 
     /// A handler each of whose listener reactions and commands takes
     /// [`DELAY`], but for the one at `pause`, which waits for the test
-    /// instead. It registers `listeners` on launch. It counts the reactions
-    /// and commands it is handed, and every call into it once `asked` is set.
+    /// instead. It registers `listeners` on launch. It counts the reactions,
+    /// commands and registrations it is handed, and every call into it once
+    /// `asked` is set.
     struct Slow {
         listeners: Vec<Listener>,
         pause: Pause,
@@ -781,6 +790,7 @@ mod test {
         asked: Arc<AtomicBool>,
         reactions: Arc<AtomicUsize>,
         commands: Arc<AtomicUsize>,
+        registered: Arc<AtomicUsize>,
         after: Arc<AtomicUsize>,
     }
 
@@ -792,13 +802,13 @@ mod test {
             }
         }
 
-        /// One reaction or command: at the pause, waits for the test;
-        /// otherwise takes [`DELAY`].
+        /// One reaction, command or registration: at the pause, waits for
+        /// the test; otherwise a reaction or a command takes [`DELAY`].
         fn work(&self, at: Pause) {
             if at == self.pause {
                 self.paused.send(()).unwrap();
                 self.resume.recv().unwrap();
-            } else {
+            } else if !matches!(at, Pause::Registered(_)) {
                 thread::sleep(DELAY);
             }
         }
@@ -851,6 +861,8 @@ mod test {
 
         fn listener_registered(&mut self, _: Token, _: &Listener) {
             self.handed();
+            let n = self.registered.fetch_add(1, Ordering::SeqCst) + 1;
+            self.work(Pause::Registered(n));
         }
 
         fn transport_registered(&mut self, _: Token, _: &TestTransport) {
@@ -882,6 +894,8 @@ mod test {
         reactions: usize,
         /// The commands handed to it.
         commands: usize,
+        /// The listeners registered.
+        registered: usize,
         /// The calls into it after the shutdown was asked.
         after: usize,
         /// From the paused call's return to the reactor thread's end.
@@ -897,6 +911,7 @@ mod test {
         let (go_on, resume) = chan::bounded(1);
         let asked = Arc::new(AtomicBool::new(false));
         let (reactions, handled, after) = (Arc::default(), Arc::default(), Arc::default());
+        let registered = Arc::default();
         let reactor = Reactor::new(
             Slow {
                 listeners,
@@ -906,6 +921,7 @@ mod test {
                 asked: asked.clone(),
                 reactions: Arc::clone(&reactions),
                 commands: Arc::clone(&handled),
+                registered: Arc::clone(&registered),
                 after: Arc::clone(&after),
             },
             "test".to_owned(),
@@ -930,6 +946,7 @@ mod test {
         Stop {
             reactions: reactions.load(Ordering::SeqCst),
             commands: handled.load(Ordering::SeqCst),
+            registered: registered.load(Ordering::SeqCst),
             after: after.load(Ordering::SeqCst),
             joined: resumed.elapsed(),
         }
@@ -981,5 +998,23 @@ mod test {
             "the reactor ended {:?} after the stop; the commands after it take {rest:?}",
             stop.joined
         );
+    }
+
+    // Review of heartwood #36, round 1: a shutdown stops the drain of the
+    // handler's actions. The handler has 32 listeners to register on launch;
+    // the shutdown is asked while the third registration is handed over. No
+    // action is taken from the handler after it, and none is applied.
+    #[test]
+    fn a_shutdown_stops_the_action_drain() {
+        const LISTENERS: usize = 32;
+        const PAUSE: usize = 3;
+
+        let listeners = (0..LISTENERS)
+            .map(|_| Listener::bind(([127, 0, 0, 1], 0).into()).unwrap())
+            .collect();
+        let stop = stop_at(listeners, 0, Pause::Registered(PAUSE));
+
+        assert_eq!(stop.after, 0, "the handler was called after the shutdown");
+        assert_eq!(stop.registered, PAUSE);
     }
 }

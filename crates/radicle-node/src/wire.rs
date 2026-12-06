@@ -1468,7 +1468,13 @@ where
     type Item = Action;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(ev) = self.service.next() {
+        // Once a shutdown has been asked of the reactor, nothing more is taken from the
+        // service's outbox, and no action is handed back: no write, dial or fetch starts after
+        // it, and the reactor ends without them. An item taken before it is applied whole.
+        while !self.shutdown.is_set() {
+            let Some(ev) = self.service.next() else {
+                break;
+            };
             match ev {
                 Io::Write(node_id, msgs) => {
                     let (fd, link) = match self.peers.lookup(&node_id) {
@@ -1602,6 +1608,9 @@ where
                     ));
                 }
             }
+        }
+        if self.shutdown.is_set() {
+            return None;
         }
         self.actions.pop_front()
     }
@@ -2677,10 +2686,11 @@ mod test {
     }
 
     /// A gate that asks the reactor's shutdown when it is asked about `at`,
-    /// and allows every address.
+    /// and answers `allows` for every address.
     struct ShutdownAt {
         at: net::IpAddr,
         controller: reactor::Controller,
+        allows: bool,
     }
 
     impl std::fmt::Debug for ShutdownAt {
@@ -2694,7 +2704,7 @@ mod test {
             if addr.ip() == self.at {
                 self.controller.clone().shutdown().ok();
             }
-            true
+            self.allows
         }
 
         fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<net::SocketAddr>> {
@@ -2722,6 +2732,7 @@ mod test {
         let gate = Arc::new(ShutdownAt {
             at: cids,
             controller: controller.clone(),
+            allows: true,
         });
         let mut alice = TestPeer::new_with("alice", 7, MockStorage::empty(), |config| {
             config.gate = gate;
@@ -2781,5 +2792,87 @@ mod test {
             wire.peers.get_mut(&Token(1)),
             Some(Peer::Connected { inbox, .. }) if !inbox.is_empty()
         ));
+    }
+
+    // Review of heartwood #36, round 1: a shutdown asked while the wire takes
+    // the service's outbox stops the drain. Alice's outbox holds a write to
+    // Bob, a dial of Cid, then a fetch from Bob; the shutdown is asked as the
+    // dial's address is checked at the gate (which refuses it, so no socket
+    // is opened). The fetch isn't taken: no stream is opened and no task
+    // reaches the workers. The write's action, queued before the shutdown,
+    // isn't handed back either.
+    #[test]
+    fn a_shutdown_stops_the_outbox_drain() {
+        use crate::test::peer::Peer as TestPeer;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
+        let (sender, _control) = chan::unbounded();
+        let controller = reactor::Controller::new(sender, waker);
+        let cids = net::IpAddr::from([8, 8, 8, 8]);
+
+        let storage = arbitrary::nonempty_storage(1);
+        let rid = *storage.repos.keys().next().unwrap();
+        let mut alice = TestPeer::with_storage("alice", 7, storage);
+        let (bob, cid) = (TestPeer::bob(), TestPeer::cid());
+        alice.connect_to(&bob);
+        alice.command(protocol::service::Command::AnnounceInventory);
+        alice.command(protocol::service::Command::Connect(
+            *cid.nid(),
+            net::SocketAddr::new(cids, node::DEFAULT_PORT).into(),
+            radicle::node::ConnectOptions::default(),
+        ));
+        let (fetch, _fetched) = protocol::service::Command::fetch(
+            rid,
+            *bob.nid(),
+            radicle::node::DEFAULT_TIMEOUT,
+            None,
+        );
+        alice.command(fetch);
+        let queued = Service::outbox(&mut alice).queue();
+        let at = |f: &dyn Fn(&Io) -> bool| queued.iter().position(f).expect("queued");
+        let write = at(&|io| matches!(io, Io::Write(nid, _) if nid == bob.nid()));
+        let dial = at(&|io| matches!(io, Io::Connect(nid, _) if nid == cid.nid()));
+        let fetching = at(&|io| matches!(io, Io::Fetch { rid: r, .. } if *r == rid));
+        assert!(write < dial && dial < fetching, "{queued:?}");
+
+        let (worker, tasks) = chan::unbounded::<Task>();
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(ShutdownAt {
+                at: cids,
+                controller: controller.clone(),
+                allows: false,
+            }),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            controller.shutdown_flag(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+
+        let actions = std::iter::from_fn(|| wire.next()).count();
+
+        assert!(
+            controller.shutdown_flag().is_set(),
+            "Cid's dial wasn't taken"
+        );
+        assert!(tasks.try_recv().is_err(), "the fetch reached the workers");
+        assert!(streams_of(&mut wire, Token(1)).streams.is_empty());
+        assert_eq!(actions, 0, "actions were handed back after the shutdown");
+        assert!(
+            Service::outbox(&mut wire.service)
+                .queue()
+                .iter()
+                .any(|io| matches!(io, Io::Fetch { rid: r, .. } if *r == rid)),
+            "the fetch left the service's outbox"
+        );
     }
 }
