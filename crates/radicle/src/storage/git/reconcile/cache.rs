@@ -2167,6 +2167,12 @@ mod tests {
             .join(&hex[..2])
             .join(&hex[2..]);
         assert!(path.exists(), "{oid} is a loose object");
+        // libgit2 writes loose objects read-only, which Windows doesn't
+        // delete.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
