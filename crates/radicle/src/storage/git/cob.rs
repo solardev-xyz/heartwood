@@ -101,6 +101,10 @@ impl change::Storage for Repository {
     fn size_of(&self, id: &Oid, limit: u64) -> Result<Option<u64>, Self::LoadError> {
         self.backend.size_of(id, limit)
     }
+
+    fn unloaded(error: &Self::LoadError) -> change::store::Unloaded {
+        <git::raw::Repository as change::Storage>::unloaded(error)
+    }
 }
 
 impl cob::object::Storage for Repository {

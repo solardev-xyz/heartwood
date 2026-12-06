@@ -195,6 +195,39 @@ impl change::Storage for git2::Repository {
         Ok(Some(size))
     }
 
+    /// A git error is the store's, but for an object of another type than
+    /// a commit (`GIT_ENOTFOUND` in `GIT_ERROR_INVALID`): the ref or parent
+    /// that names it is what isn't a change. libgit2 checks each object's
+    /// hash as it reads it, so a commit that reads is as its author wrote it,
+    /// and what fails to parse in it is the change's.
+    fn unloaded(error: &error::Load) -> change::store::Unloaded {
+        use super::commit::error::{Parse, Read};
+        use change::store::Unloaded;
+        use error::Load as E;
+
+        let git = |e: &git2::Error| {
+            if e.code() == git2::ErrorCode::NotFound && e.class() == git2::ErrorClass::Invalid {
+                Unloaded::NotAChange
+            } else {
+                Unloaded::Unreadable
+            }
+        };
+        match error {
+            E::Read(Read::Git(e)) | E::Read(Read::Parse(Parse::Git(e))) | E::Git(e) => git(e),
+            E::NoManifest(_) | E::ManifestIsNotBlob(_) => Unloaded::NotAChange,
+            E::Read(Read::Parse(Parse::Header(_) | Parse::Utf8(_)))
+            | E::Signatures(_)
+            | E::InvalidManifest { .. }
+            | E::NoChange(_)
+            | E::ChangeNotBlob(_)
+            | E::ChangeNotSigned(_)
+            | E::TooManySignatures(_)
+            | E::TooManyResources(_)
+            | E::ResourceTrailer(_)
+            | E::Utf8(_) => Unloaded::Malformed,
+        }
+    }
+
     fn load(&self, id: Self::ObjectId) -> Result<Entry, Self::LoadError> {
         let commit = super::commit::Commit::read(self, id.into())?;
         let timestamp = commit.committer().time.seconds() as u64;

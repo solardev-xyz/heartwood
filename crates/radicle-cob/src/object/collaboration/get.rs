@@ -2,7 +2,7 @@
 
 use oid::Oid;
 
-use crate::change_graph::{ChangeGraph, Limits, StrictError};
+use crate::change_graph::{ChangeGraph, Limits, Strict, StrictError};
 use crate::{CollaborativeObject, Evaluate, ObjectId, TypeName};
 
 use super::error;
@@ -43,20 +43,28 @@ where
 /// Get a [`CollaborativeObject`] strictly, from the changes `tips` reach
 /// alone, within `limits`, if it exists.
 ///
-/// Where [`get`] leaves out a change that doesn't load, or a branch whose
-/// signature is invalid or whose actions don't apply, this fails, so a
-/// caller never takes a partial object for the whole one. So does a change
-/// of another type, or another object's history among `tips`. `stop` is
-/// asked before each change: once it says so, the load fails with
+/// It is what [`get`] gives from the same tips, but for what the store fails
+/// to read: a commit `tips` reach that the store can't read fails it, where
+/// [`get`] would leave it out, so a caller never takes a partial object for
+/// the whole one. What [`get`] leaves out, as the history's own, is left
+/// out and reported:
+/// - a commit that doesn't load as a change, though the store reads it
+///   ([`Strict::skipped`]);
+/// - a change whose signature is invalid or whose actions don't apply, with
+///   its branch ([`Strict::discarded`]).
+///
+/// A root that [`get`] fails on fails it too ([`StrictError::Evaluate`]): it
+/// isn't among the changes `tips` reach, or its signature doesn't verify,
+/// or it doesn't initialize the object. So does a history past `limits`.
+/// `stop` is asked before each change: once it says so, the load fails with
 /// [`StrictError::Stopped`]. `None` if `tips` is empty.
 pub fn get_strict<T, S>(
     storage: &S,
-    typename: &TypeName,
     oid: &ObjectId,
     tips: &[Oid],
     limits: &Limits,
     stop: &dyn Fn() -> bool,
-) -> Result<Option<CollaborativeObject<T>>, StrictError>
+) -> Result<Option<Strict<T>>, StrictError>
 where
     T: Evaluate<S>,
     S: crate::change::Storage<
@@ -66,8 +74,9 @@ where
             Signature = crypto::Signature,
         >,
 {
-    let Some(graph) = ChangeGraph::load_strict(storage, tips, typename, oid, limits, stop)? else {
+    if tips.is_empty() {
         return Ok(None);
-    };
-    graph.evaluate_strict(storage, stop).map(Some)
+    }
+    let (graph, skipped) = ChangeGraph::load_strict(storage, tips, oid, limits, stop)?;
+    graph.evaluate_strict(storage, skipped, stop).map(Some)
 }
