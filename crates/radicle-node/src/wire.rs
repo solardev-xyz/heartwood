@@ -1604,6 +1604,20 @@ where
                             target: "wire",
                             "Worker pool failed to accept outgoing fetch request: {e}"
                         );
+                        // No worker owns the stream: it is closed, the peer never hears of
+                        // it, and the fetch fails, so that the service clears it and answers
+                        // its callers.
+                        if let Some(s) = streams.unregister(&stream) {
+                            s.channels.close();
+                        }
+                        self.service.fetched(
+                            rid,
+                            remote,
+                            Err(protocol::worker::FetchError::Io(io::Error::other(format!(
+                                "the worker pool didn't take the fetch: {e}"
+                            )))),
+                        );
+                        continue;
                     }
                     let metrics = self.metrics.peer(remote);
                     metrics.streams_opened += 1;
@@ -3006,5 +3020,96 @@ mod test {
                 .join(", ")
         );
         assert_eq!(left_in_outbox(&mut wire, rid), (false, false));
+    }
+
+    /// Alice, connected to Bob on token 1, with a fetch from Bob in her
+    /// outbox, in a wire whose workers' queue is `worker`. Returns the wire,
+    /// the fetch's repository, and its reply.
+    #[allow(clippy::type_complexity)]
+    fn fetch_with(
+        worker: chan::Sender<Task>,
+    ) -> (
+        Wire<radicle::node::Database, MockStorage>,
+        RepoId,
+        std::sync::mpsc::Receiver<protocol::service::command::Result<radicle::node::FetchResult>>,
+    ) {
+        use crate::test::peer::Peer as TestPeer;
+
+        let storage = arbitrary::nonempty_storage(1);
+        let rid = *storage.repos.keys().next().unwrap();
+        let mut alice = TestPeer::with_storage("alice", 7, storage);
+        let bob = TestPeer::bob();
+        alice.connect_to(&bob);
+        let (fetch, fetched) = protocol::service::Command::fetch(
+            rid,
+            *bob.nid(),
+            radicle::node::DEFAULT_TIMEOUT,
+            None,
+        );
+        alice.command(fetch);
+        assert!(alice.fetcher().active_fetches().contains_key(&rid));
+
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(radicle::node::dial::Open),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            reactor::ShutdownFlag::default(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+
+        (wire, rid, fetched)
+    }
+
+    // Review of heartwood #36, round 3 (from before this PR, and upstream's
+    // too): a fetch the worker pool doesn't take, its queue full or its
+    // workers gone, has no stream left open and sends no `Open`; it fails, so
+    // that the service clears it and its caller hears so.
+    #[test]
+    fn a_fetch_the_workers_refuse_fails_without_an_open() {
+        // A queue of none, with no worker waiting: full.
+        let (full, _workers) = chan::bounded::<Task>(0);
+        // A queue whose workers are gone.
+        let (gone, workers) = chan::bounded::<Task>(1);
+        drop(workers);
+
+        for (case, worker) in [("full", full), ("disconnected", gone)] {
+            let (mut wire, rid, fetched) = fetch_with(worker);
+
+            let actions = std::iter::from_fn(|| wire.next()).collect::<Vec<_>>();
+
+            assert!(
+                actions.is_empty(),
+                "{case}: actions handed back: {}",
+                actions
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            assert!(
+                streams_of(&mut wire, Token(1)).streams.is_empty(),
+                "{case}: a stream is left open"
+            );
+            assert!(
+                matches!(
+                    fetched.try_recv(),
+                    Ok(Ok(radicle::node::FetchResult::Failed { .. }))
+                ),
+                "{case}: the fetch's caller wasn't told it failed"
+            );
+            assert!(
+                !wire.service.fetcher().active_fetches().contains_key(&rid),
+                "{case}: the fetch is still active"
+            );
+        }
     }
 }
