@@ -389,6 +389,9 @@ pub(crate) struct Wire<D, S> {
     next_resolution: u64,
     /// The error the service stopped the node with, once it has.
     stopped: Stopped,
+    /// Set once a shutdown has been asked of the reactor: the frames of a peer's
+    /// inbox after it aren't handled.
+    shutdown: reactor::ShutdownFlag,
     /// Each peer's transport write buffer, as the wire sees it.
     outboxes: HashMap<Token, Outbox>,
     /// The streams whose data waits for their peer's write buffer to drain.
@@ -454,6 +457,7 @@ where
         gate: Arc<dyn Gate>,
         resolvers: resolver::Resolvers,
         stopped: Stopped,
+        shutdown: reactor::ShutdownFlag,
     ) -> Self {
         assert!(service.started().is_some(), "Service must be initialized");
 
@@ -473,6 +477,7 @@ where
             resolving: HashMap::new(),
             next_resolution: 0,
             stopped,
+            shutdown,
             outboxes: HashMap::new(),
             waiting: HashSet::new(),
             isolation: Isolation::new(),
@@ -808,6 +813,9 @@ where
     /// a frame held for its worker first. A stream's frame whose worker's
     /// channel is full is held, and the peer's transport stops reading until
     /// it is delivered. Nothing here waits on a worker.
+    ///
+    /// Once a shutdown has been asked of the reactor, the frames left stay in
+    /// the inbox: the reactor ends without them.
     fn take_frames(&mut self, token: Token) {
         // The streams open with every peer.
         let mut open = self
@@ -850,6 +858,9 @@ where
         }
 
         loop {
+            if self.shutdown.is_set() {
+                break;
+            }
             match inbox.deserialize_next() {
                 Ok(Some(Frame {
                     data: FrameData::Control(frame::Control::Open { stream }),
@@ -2337,6 +2348,7 @@ mod test {
             Arc::new(radicle::node::dial::Open),
             resolver::Resolvers::closed(),
             Stopped::default(),
+            reactor::ShutdownFlag::default(),
         );
 
         (wire, rid, bob_id, bob_addr)
@@ -2478,6 +2490,7 @@ mod test {
             Arc::new(radicle::node::dial::Open),
             resolver::Resolvers::closed(),
             Stopped::default(),
+            reactor::ShutdownFlag::default(),
         );
         for (token, peer) in [(Token(1), &bob), (Token(2), &eve)] {
             let addr = NetAddr {
@@ -2661,5 +2674,112 @@ mod test {
         wire.tick();
         assert_eq!(sent(&wire), 1);
         assert!(!wire.waiting.contains(&(bob, stream)));
+    }
+
+    /// A gate that asks the reactor's shutdown when it is asked about `at`,
+    /// and allows every address.
+    struct ShutdownAt {
+        at: net::IpAddr,
+        controller: reactor::Controller,
+    }
+
+    impl std::fmt::Debug for ShutdownAt {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ShutdownAt").field("at", &self.at).finish()
+        }
+    }
+
+    impl Gate for ShutdownAt {
+        fn allows(&self, _target: &Address, addr: &net::SocketAddr) -> bool {
+            if addr.ip() == self.at {
+                self.controller.clone().shutdown().ok();
+            }
+            true
+        }
+
+        fn resolve(&self, _host: &str, _port: u16) -> io::Result<Vec<net::SocketAddr>> {
+            Ok(vec![])
+        }
+    }
+
+    // freedom-core #612: a shutdown asked while the wire handles a peer's
+    // frames leaves the frames after it in the inbox, for the reactor to end
+    // without them. Bob sends Cid's and Dan's node announcements at once; the
+    // shutdown is asked while Cid's is handled, as the service checks its
+    // address. Cid enters the address book, and Dan's frame isn't handled.
+    #[test]
+    fn frames_after_a_shutdown_are_not_handled() {
+        use crate::test::peer::Peer as TestPeer;
+        use protocol::service::message::NodeAnnouncement;
+        use radicle::node::address::Store as _;
+        use reactor::ReactionHandler as _;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
+        let (sender, _control) = chan::unbounded();
+        let controller = reactor::Controller::new(sender, waker);
+        let cids = net::IpAddr::from([8, 8, 8, 8]);
+        let gate = Arc::new(ShutdownAt {
+            at: cids,
+            controller: controller.clone(),
+        });
+        let mut alice = TestPeer::new_with("alice", 7, MockStorage::empty(), |config| {
+            config.gate = gate;
+        });
+        let (bob, cid, dan) = (TestPeer::bob(), TestPeer::cid(), TestPeer::dan());
+        alice.connect_to(&bob);
+
+        let timestamp = node::Timestamp::from(*alice.clock());
+        let announcement = |signer: &crypto::SigningKey, ip: [u8; 4]| {
+            let addresses: Vec<Address> = vec![net::SocketAddr::from((ip, 8776)).into()];
+            let ann = NodeAnnouncement {
+                version: node::PROTOCOL_VERSION,
+                features: node::Features::SEED,
+                timestamp,
+                alias: node::Alias::new("seed"),
+                addresses: addresses.try_into().unwrap(),
+                nonce: 0,
+                agent: node::UserAgent::default(),
+            }
+            .solve(0)
+            .unwrap();
+            Frame::gossip(Link::Inbound, Message::node(ann, signer)).encode_to_vec()
+        };
+        let mut data = announcement(cid.secret_key(), [8, 8, 8, 8]);
+        data.extend(announcement(dan.secret_key(), [9, 9, 9, 9]));
+
+        let (worker, _tasks) = chan::unbounded::<Task>();
+        let mut wire = Wire::new(
+            alice.into_service(),
+            worker,
+            crypto::SigningKey::mock(100),
+            Arc::new(radicle::node::dial::Open),
+            resolver::Resolvers::closed(),
+            Stopped::default(),
+            controller.shutdown_flag(),
+        );
+        let addr = NetAddr {
+            host: HostName::Ip(net::IpAddr::from([8, 8, 4, 4])),
+            port: node::DEFAULT_PORT,
+        };
+        wire.peers
+            .insert(Token(1), Peer::connected(*bob.nid(), addr, Link::Outbound));
+        wire.outboxes.insert(Token(1), Outbox::default());
+        wire.transport_reacted(Token(1), SessionEvent::Data(data), Instant::now());
+
+        assert!(controller.shutdown_flag().is_set());
+        let addresses = wire.service.database().addresses();
+        assert!(
+            addresses.get(cid.nid()).unwrap().is_some(),
+            "Cid's frame wasn't handled"
+        );
+        assert!(
+            addresses.get(dan.nid()).unwrap().is_none(),
+            "Dan's frame was handled"
+        );
+        assert!(matches!(
+            wire.peers.get_mut(&Token(1)),
+            Some(Peer::Connected { inbox, .. }) if !inbox.is_empty()
+        ));
     }
 }

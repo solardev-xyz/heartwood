@@ -614,6 +614,7 @@ impl Runtime {
                     initialized = Err(e);
                     return Err(io::Error::other(reason));
                 }
+                let shutdown = controller.shutdown_flag();
                 let (queue, workers) = resolver::spawn(
                     gate.clone(),
                     controller,
@@ -629,6 +630,7 @@ impl Runtime {
                     gate,
                     queue,
                     stopped.clone(),
+                    shutdown,
                 );
                 for listener in listeners {
                     wire.listen(listener);
