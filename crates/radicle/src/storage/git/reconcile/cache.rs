@@ -25,9 +25,9 @@
 //!      change names as a parent with no trailer), or a change that doesn't
 //!      parse, with the commits it names as parents;
 //!    - a change whose signature doesn't verify, or whose actions don't
-//!      apply (one its author isn't authorized for among them, or an object
-//!      it names past its parents that the store doesn't hold), with its
-//!      branch;
+//!      apply (one its author isn't authorized for among them, or a read of
+//!      an object it names past its parents that the store doesn't hold),
+//!      with its branch;
 //!    - a whole COB whose root is so, or isn't among the changes its tips
 //!      reach: it has no row.
 //!
@@ -613,11 +613,13 @@ enum Fault {
     /// doesn't inflate or whose hash doesn't match, memory), the COB store's
     /// own errors, and any error of a type or class this doesn't know.
     Store,
-    /// An object the store doesn't hold (`GIT_ERROR_ODB`). git's
+    /// An object the store doesn't hold (`GIT_ERROR_ODB`): the one libgit2's
+    /// error names, if it gives its whole ID ([`missing_oid`]). git's
     /// connectivity guarantees every object a commit's parents reach, so
-    /// this is the store's, but for an object the change names past its
-    /// parents that the store doesn't hold ([`names_absent_past_parents`]).
-    Missing,
+    /// this is the store's, but for that very object when the change names
+    /// it past its parents and the store doesn't hold it
+    /// ([`absent_past_parents`]).
+    Missing(Option<git::Oid>),
 }
 
 /// Whose `error`, the error a COB's change gave as its actions applied, is.
@@ -720,14 +722,33 @@ fn fault_git(e: &git::raw::Error) -> Fault {
         // heartwood's own `blob_at`, for a path that holds no blob
         // (`GIT_ERROR_NONE`).
         (ErrorCode::NotFound, C::Tree | C::Invalid | C::None) => Fault::History,
-        (ErrorCode::NotFound | ErrorCode::GenericError, C::Odb) => Fault::Missing,
+        (ErrorCode::NotFound | ErrorCode::GenericError, C::Odb) => Fault::Missing(missing_oid(e)),
         _ => Fault::Store,
     }
 }
 
+/// The object libgit2's `e` says the store doesn't hold, by its whole ID:
+/// `object not found - <what> (<id>)`, as libgit2 writes it for an object
+/// it looked up by its whole ID and found in no backend. `None` for any
+/// other message, or a shorter ID.
+fn missing_oid(e: &git::raw::Error) -> Option<git::Oid> {
+    let id = e
+        .message()
+        .strip_prefix("object not found - ")?
+        .rsplit_once('(')?
+        .1
+        .strip_suffix(')')?;
+    if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    git::raw::Oid::from_str(id).ok().map(git::Oid::from)
+}
+
 /// Whether a COB's change `change`, whose actions gave `error`, is left out
-/// as heartwood's own load leaves it out: for its history, or for an object
-/// the store doesn't hold that the change names past its parents.
+/// as heartwood's own load leaves it out: for its history, or because the
+/// read that failed is of an object the change names past its parents,
+/// which the store doesn't hold. Any other missing object, and one this
+/// can't tell, is the store's.
 fn left_out(
     repo: &Repository,
     kind: Kind,
@@ -736,27 +757,27 @@ fn left_out(
 ) -> bool {
     match fault(error) {
         Fault::History => true,
-        Fault::Store => false,
-        Fault::Missing => names_absent_past_parents(repo, kind, change),
+        Fault::Store | Fault::Missing(None) => false,
+        Fault::Missing(Some(missing)) => absent_past_parents(repo, kind, change).contains(&missing),
     }
 }
 
-/// Whether the change `change` of a COB of `kind` names, past its commit's
-/// parents, an object the store doesn't hold: an identity revision or a
-/// merge's commit that isn't one of its parents, or a submodule where its
-/// identity revision's document should be. git's connectivity doesn't
-/// guarantee the store holds such an object. heartwood writes each as a
-/// parent, and a document as a blob; a change that names one otherwise may
-/// name what its author never published, and heartwood's own load leaves it
-/// out on every node that lacks it. Every other object its actions read, its
-/// parents reach.
+/// The objects the change `change` of a COB of `kind` names past its
+/// commit's parents that the store doesn't hold: an identity revision or a
+/// merge's commit that isn't one of its parents, or a submodule's commit
+/// where its identity revision's document should be. git's connectivity
+/// doesn't guarantee the store holds such an object. heartwood writes each
+/// as a parent, and a document as a blob; a change that names one otherwise
+/// may name what its author never published, and heartwood's own load
+/// leaves it out on every node that lacks it. Every other object its actions
+/// read, its parents reach.
 ///
-/// Only what this reads establishes it: a read that fails here is the
-/// store's, as the change's own was, and it is `false`.
-fn names_absent_past_parents(repo: &Repository, kind: Kind, change: git::Oid) -> bool {
+/// Only what this reads establishes them: a read that fails here is the
+/// store's, as the change's own was, and none are.
+fn absent_past_parents(repo: &Repository, kind: Kind, change: git::Oid) -> Vec<git::Oid> {
     let (Ok(commit), Ok(odb)) = (repo.backend.find_commit(change.into()), repo.backend.odb())
     else {
-        return false;
+        return Vec::new();
     };
     let parents = commit.parent_ids().map(git::Oid::from).collect::<Vec<_>>();
     let absent = |oid: &git::Oid| !odb.exists((*oid).into());
@@ -764,7 +785,7 @@ fn names_absent_past_parents(repo: &Repository, kind: Kind, change: git::Oid) ->
     let (identity, merges) = match kind {
         Kind::Issue => match cob::Op::<issue::Action>::load(repo, change) {
             Ok(op) => (op.identity, Vec::new()),
-            Err(_) => return false,
+            Err(_) => return Vec::new(),
         },
         Kind::Patch => match cob::Op::<patch::Action>::load(repo, change) {
             Ok(op) => {
@@ -778,27 +799,29 @@ fn names_absent_past_parents(repo: &Repository, kind: Kind, change: git::Oid) ->
                     .collect::<Vec<_>>();
                 (op.identity, merges)
             }
-            Err(_) => return false,
+            Err(_) => return Vec::new(),
         },
     };
-    if merges.iter().any(past) {
-        return true;
-    }
+    let mut named = merges.into_iter().filter(past).collect::<Vec<_>>();
     let Some(identity) = identity else {
-        return false;
+        return named;
     };
     if past(&identity) {
-        return true;
+        named.push(identity);
+        return named;
     }
     // A submodule's commit is another repository's.
     let path = std::path::Path::new("embeds").join(*crate::identity::doc::PATH);
-    repo.backend
+    let submodule = repo
+        .backend
         .find_commit(identity.into())
         .and_then(|revision| revision.tree())
         .and_then(|tree| tree.get_path(&path))
-        .is_ok_and(|entry| {
-            entry.kind() == Some(git::raw::ObjectType::Commit) && absent(&entry.id().into())
-        })
+        .ok()
+        .filter(|entry| entry.kind() == Some(git::raw::ObjectType::Commit))
+        .map(|entry| git::Oid::from(entry.id()));
+    named.extend(submodule.filter(past));
+    named
 }
 
 /// `object`'s JSON, unless it is longer than `max` bytes: written into a
@@ -2587,6 +2610,86 @@ mod tests {
     }
 
     #[test]
+    // Review of heartwood #35, round 2: a merge's commit named past the
+    // change's parents, and absent, doesn't excuse another missing object.
+    // A patch's identity revision, a parent of its change, whose document's
+    // blob is missing, is read before the change's actions apply: that is
+    // the read that fails, and it is the store's, though the change also
+    // merges a commit that isn't there. The COB fails, at its root and at a
+    // later change. Before the blob went, the later change was left out for
+    // the merge alone.
+    fn a_merge_absent_past_the_parents_doesn_t_excuse_a_missing_revision() {
+        let f = fixture();
+        let id = f.ids(Kind::Patch)[0];
+        let tip = f.tip(Kind::Patch, &id);
+        let nowhere = git::Oid::from(git::raw::Oid::from_bytes(&[7; 20]).unwrap());
+        let merge = |revision| patch::Action::Merge {
+            revision,
+            commit: nowhere,
+        };
+        let materialized = |id: ObjectId, tip: git::Oid| {
+            // A handle of its own: libgit2 caches what a handle has read.
+            let repo = Repository::open(f.repo().path(), f.repo().id).unwrap();
+            materialize_within(&repo, Kind::Patch, id, &[tip], &LIMITS, MAX_ROW, &|| false)
+        };
+
+        let (root_revision, root_blob) = revision(f.repo(), Part::Blob, 0);
+        let root = change(
+            &f,
+            &patch::TYPENAME,
+            root_revision,
+            vec![],
+            vec![],
+            &[
+                patch::Action::Revision {
+                    description: "Its description.".to_owned(),
+                    base: tip,
+                    oid: tip,
+                    resolves: Default::default(),
+                },
+                patch::Action::Edit {
+                    title: cob::Title::new("Merged nowhere").unwrap(),
+                    target: MergeTarget::Delegates,
+                },
+                merge(patch::RevisionId::from(*id)),
+            ],
+        );
+        let (later_revision, later_blob) = revision(f.repo(), Part::Blob, 1);
+        let later = change(
+            &f,
+            &patch::TYPENAME,
+            later_revision,
+            vec![],
+            vec![tip],
+            &[merge(patch::RevisionId::from(*id))],
+        );
+        let root_id = ObjectId::from(root);
+        assert!(materialized(root_id, root).is_ok());
+        let merged = materialized(id, later).unwrap();
+        assert!(merged.row.is_some());
+        let left_out = merged.left_out.unwrap();
+        assert_eq!(
+            (left_out.whole, left_out.first, left_out.why),
+            (false, later, Why::Actions)
+        );
+        assert!(
+            left_out.reason.contains(&nowhere.to_string()),
+            "{}",
+            left_out.reason
+        );
+
+        remove(f.repo(), root_blob);
+        remove(f.repo(), later_blob);
+        for (id, tip, blob) in [(root_id, root, root_blob), (id, later, later_blob)] {
+            let err = materialized(id, tip).unwrap_err();
+            assert!(
+                matches!(&err, Error::Cob { reason, .. } if reason.contains(&blob.to_string())),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     // Which errors of a change's actions are its history's, which a read's
     // that failed, and which an object's the store doesn't hold. Review of
     // heartwood #35, round 1: an object the store doesn't hold
@@ -2634,37 +2737,63 @@ mod tests {
         }
         // An object the store doesn't hold: missing, for the change to say
         // whose.
+        // An object the store doesn't hold: missing, with the object
+        // libgit2's error names, for the change to say whose. Review of
+        // heartwood #35, round 2: the object, not just any the change names.
+        let id = git::Oid::from_sha1([7; 20]);
+        let missing = |code| {
+            GitError::new(
+                code,
+                ErrorClass::Odb,
+                format!("object not found - no match for id ({id})"),
+            )
+        };
         assert_eq!(
-            fault(&issue::Error::Doc(DocError::Git(not_found(
-                ErrorClass::Odb
+            fault(&issue::Error::Doc(DocError::Git(missing(
+                ErrorCode::NotFound
             )))),
-            Fault::Missing
+            Fault::Missing(Some(id))
         );
         assert_eq!(
-            fault(&patch::Error::Doc(DocError::Git(not_found(
-                ErrorClass::Odb
+            fault(&patch::Error::Doc(DocError::Git(missing(
+                ErrorCode::NotFound
             )))),
-            Fault::Missing
+            Fault::Missing(Some(id))
         );
         assert_eq!(
-            fault(&patch::Error::Git(not_found(ErrorClass::Odb))),
-            Fault::Missing
+            fault(&patch::Error::Git(missing(ErrorCode::NotFound))),
+            Fault::Missing(Some(id))
         );
         // libgit2's revision walk, a merge's ancestry check, gives a commit it
         // doesn't find as `GIT_ERROR`.
         assert_eq!(
-            fault(&patch::Error::Git(git(
-                ErrorCode::GenericError,
-                ErrorClass::Odb
-            ))),
-            Fault::Missing
+            fault(&patch::Error::Git(missing(ErrorCode::GenericError))),
+            Fault::Missing(Some(id))
         );
         assert_eq!(
-            fault(&issue::Error::Op(cob::op::OpEncodingError::Git(not_found(
-                ErrorClass::Odb
+            fault(&issue::Error::Op(cob::op::OpEncodingError::Git(missing(
+                ErrorCode::NotFound
             )))),
-            Fault::Missing
+            Fault::Missing(Some(id))
         );
+        // One whose object it can't tell: still missing, with none.
+        let short = id.to_string()[..7].to_owned();
+        for message in [
+            "test".to_owned(),
+            format!("object not found - no match for id ({short})"),
+            format!("failed to find {id}"),
+            format!("object not found - no match for id ({id}"),
+        ] {
+            assert_eq!(
+                fault(&patch::Error::Git(GitError::new(
+                    ErrorCode::NotFound,
+                    ErrorClass::Odb,
+                    message.as_str()
+                ))),
+                Fault::Missing(None),
+                "{message}"
+            );
+        }
         // A read that failed, and a class it doesn't know: the store's.
         let unread = [
             git(ErrorCode::HashsumMismatch, ErrorClass::Odb),
