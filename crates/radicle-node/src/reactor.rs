@@ -193,6 +193,14 @@ pub trait ReactionHandler: Send + Iterator<Item = Action<Self::Listener, Self::T
         false
     }
 
+    /// Whether the actions the handler has yet to hand over come of work it has already
+    /// taken on, which must be applied whole: once the reactor must end, it still takes the
+    /// handler's actions while this holds, and takes none after. A handler that takes on new
+    /// work as it hands over its actions doesn't take on any once a shutdown has been asked.
+    fn has_committed_actions(&self) -> bool {
+        false
+    }
+
     /// Method called by the reactor when a previously set timeout is fired.
     ///
     /// Related: [`Action::SetTimer`].
@@ -539,11 +547,15 @@ impl<H: ReactionHandler> Runtime<H> {
         Some(awoken)
     }
 
-    /// Applies the handler's actions, one at a time, until it has none left or the reactor
-    /// must end ([`Runtime::ending`]): an action is applied whole or not at all, and none is
-    /// taken from the handler after a shutdown has been asked.
+    /// Applies the handler's actions, one at a time, until it has none left. Once the reactor
+    /// must end ([`Runtime::ending`]), it takes only the actions the handler has committed
+    /// to ([`ReactionHandler::has_committed_actions`]), so that the work an action belongs
+    /// to is applied whole, and none after them.
     fn handle_actions(&mut self, instant: Instant) {
-        while !self.ending() {
+        loop {
+            if self.ending() && !self.service.has_committed_actions() {
+                break;
+            }
             let Some(action) = self.service.next() else {
                 break;
             };
@@ -779,11 +791,13 @@ mod test {
 
     /// A handler each of whose listener reactions and commands takes
     /// [`DELAY`], but for the one at `pause`, which waits for the test
-    /// instead. It registers `listeners` on launch. It counts the reactions,
-    /// commands and registrations it is handed, and every call into it once
-    /// `asked` is set.
+    /// instead. It registers `listeners` on launch, the first `committed` of
+    /// them as committed actions. It counts the reactions, commands and
+    /// registrations it is handed, and every call into it once `asked` is set.
     struct Slow {
         listeners: Vec<Listener>,
+        committed: usize,
+        handed_out: usize,
         pause: Pause,
         paused: chan::Sender<()>,
         resume: chan::Receiver<()>,
@@ -820,6 +834,7 @@ mod test {
         fn next(&mut self) -> Option<Self::Item> {
             self.handed();
             let listener = self.listeners.pop()?;
+            self.handed_out += 1;
             Some(Action::RegisterListener(
                 Token(self.listeners.len() + 1),
                 listener,
@@ -833,6 +848,10 @@ mod test {
 
         fn tick(&mut self) {
             self.handed();
+        }
+
+        fn has_committed_actions(&self) -> bool {
+            self.handed_out < self.committed && !self.listeners.is_empty()
         }
 
         fn timer_reacted(&mut self) {
@@ -902,11 +921,11 @@ mod test {
         joined: Duration,
     }
 
-    /// Runs a [`Slow`] handler over `listeners`, and sends it `commands`
-    /// commands. While it is paused at `pause`, the shutdown is asked through
+    /// Runs a [`Slow`] handler over `listeners`, the first `committed` of
+    /// them registered as committed actions, and sends it `commands` commands. While it is paused at `pause`, the shutdown is asked through
     /// the reactor's controller; then the handler goes on, and the reactor's
     /// thread is joined.
-    fn stop_at(listeners: Vec<Listener>, commands: usize, pause: Pause) -> Stop {
+    fn stop_at(listeners: Vec<Listener>, committed: usize, commands: usize, pause: Pause) -> Stop {
         let (paused, at_pause) = chan::bounded(1);
         let (go_on, resume) = chan::bounded(1);
         let asked = Arc::new(AtomicBool::new(false));
@@ -915,6 +934,8 @@ mod test {
         let reactor = Reactor::new(
             Slow {
                 listeners,
+                committed,
+                handed_out: 0,
                 pause,
                 paused,
                 resume,
@@ -969,7 +990,7 @@ mod test {
             clients.push(std::net::TcpStream::connect(listener.local_addr()).unwrap());
             listeners.push(listener);
         }
-        let stop = stop_at(listeners, 0, Pause::Reaction(PAUSE));
+        let stop = stop_at(listeners, 0, 0, Pause::Reaction(PAUSE));
 
         assert_eq!(stop.after, 0, "the handler was called after the shutdown");
         assert_eq!(stop.reactions, PAUSE);
@@ -988,7 +1009,7 @@ mod test {
     fn a_shutdown_goes_ahead_of_queued_commands() {
         const COMMANDS: usize = 32;
 
-        let stop = stop_at(Vec::new(), COMMANDS, Pause::Command(1));
+        let stop = stop_at(Vec::new(), 0, COMMANDS, Pause::Command(1));
 
         assert_eq!(stop.after, 0, "the handler was called after the shutdown");
         assert_eq!(stop.commands, 1);
@@ -1012,9 +1033,29 @@ mod test {
         let listeners = (0..LISTENERS)
             .map(|_| Listener::bind(([127, 0, 0, 1], 0).into()).unwrap())
             .collect();
-        let stop = stop_at(listeners, 0, Pause::Registered(PAUSE));
+        let stop = stop_at(listeners, 0, 0, Pause::Registered(PAUSE));
 
         assert_eq!(stop.after, 0, "the handler was called after the shutdown");
         assert_eq!(stop.registered, PAUSE);
+    }
+
+    // Review of heartwood #36, round 2: the actions a handler has committed
+    // to are still applied once the reactor must end, and none after them.
+    // The first 5 of 32 registrations are committed; the shutdown is asked
+    // during the third. The 4th and 5th are taken and applied, then nothing.
+    #[test]
+    fn a_shutdown_still_applies_committed_actions() {
+        const LISTENERS: usize = 32;
+        const COMMITTED: usize = 5;
+        const PAUSE: usize = 3;
+
+        let listeners = (0..LISTENERS)
+            .map(|_| Listener::bind(([127, 0, 0, 1], 0).into()).unwrap())
+            .collect();
+        let stop = stop_at(listeners, COMMITTED, 0, Pause::Registered(PAUSE));
+
+        assert_eq!(stop.registered, COMMITTED);
+        // Taking each of the two, and its registration.
+        assert_eq!(stop.after, 2 * (COMMITTED - PAUSE));
     }
 }
